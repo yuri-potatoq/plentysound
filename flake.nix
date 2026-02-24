@@ -38,28 +38,42 @@
 
       perSystem = { system, pkgs, ... }:
         let
-          toolchain = (fenix.packages.${system}.toolchainOf {
-            channel = "1.93.1";
-            sha256 = "sha256-SBKjxhC6zHTu0SyJwxLlQHItzMzYZ71VCWQC2hOzpRY=";
-          }).toolchain;
+          # Use stable nixpkgs rust to avoid fenix SSL download issues
+          craneLib = crane.mkLib pkgs;
+          craneLibDev = crane.mkLib pkgs;
 
-          craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
           src = craneLib.cleanCargoSource ./.;
 
           libvosk = pkgs.callPackage ./nix/libvosk.nix { };
+          cargo-vendor-filterer = pkgs.callPackage ./nix/cargo-vendor-filterer.nix { };
 
-          commonPkgArgs = { inherit craneLib src; };
+          commonPkgArgs = {
+            inherit craneLib src;
+          };
 
-          plentysound = pkgs.callPackage ./nix/package.nix commonPkgArgs;
+          # Separate args for vendor-filterer (uses system cargo/rustc, not fenix)
+          vendorFiltererArgs = {
+            inherit src;
+            cargo-vendor-filterer = cargo-vendor-filterer;
+            cargo = pkgs.cargo;
+            rustc = pkgs.rustc;
+            cacert = pkgs.cacert;
+          };
 
-          plentysound-full = pkgs.callPackage ./nix/package.nix (commonPkgArgs // {
+          plentysound = pkgs.callPackage ./nix/package.nix (commonPkgArgs // vendorFiltererArgs);
+
+          plentysound-full = pkgs.callPackage ./nix/package.nix (commonPkgArgs // vendorFiltererArgs // {
             inherit libvosk;
             enableTranscriber = true;
           });
 
           devBuildInputs = with pkgs; [
             # Rust tooling
+            rustc
+            cargo
             rust-analyzer
+            rustfmt
+            clippy
 
             # Build tooling
             pkg-config
@@ -124,7 +138,7 @@
             };
           };
 
-          devShells.default = craneLib.devShell {
+          devShells.default = craneLibDev.devShell {
             checks = {
               inherit plentysound;
             };

@@ -1,3 +1,19 @@
 [workspace]
 members = ["plentysound", "plentysound-transcriber"]
 resolver = "2"
+
+[workspace.metadata.vendor-filter]
+platforms = ["*-unknown-linux-gnu", "*-apple-darwin"]
+tier = "2"
+all-features = true
+exclude-crate-paths = [
+  { name = "curl-sys", exclude = "curl" },
+  { name = "libz-sys", exclude = "src/zlib" },
+  { name = "libz-sys", exclude = "src/*.c" },
+  { name = "libz-sys", exclude = "src/zlib-ng" },
+  { name = "ring", exclude = "pregenerated/*.o" },
+  { name = "*", exclude = "tests" },
+  { name = "*", exclude = "*.md" },
+  { name = "*", exclude = "benches" },
+  { name = "*", exclude = "examples" },
+]
