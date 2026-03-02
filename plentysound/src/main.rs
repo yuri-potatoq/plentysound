@@ -1,15 +1,7 @@
-mod app;
-mod audio;
-mod client;
-mod daemon;
-mod event;
-mod filebrowser;
-mod log;
-mod pipewire;
-mod protocol;
-mod textinput;
-mod tray;
-mod ui;
+use plentysound::{
+    daemon,
+    client,
+};
 
 use anyhow::Result;
 

@@ -15,6 +15,9 @@ use pipewire::{
 };
 use std::sync::mpsc::{Receiver, Sender};
 
+// TODO: maybe migrate to pipewire-native-rs when its stable and working for common platforms
+// https://gitlab.freedesktop.org/pipewire/pipewire-native-rs
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,7 +1,8 @@
 use crate::filebrowser::FileBrowser;
+use crate::log;
 use crate::protocol::{
-    socket_path, ClientCommand, DaemonEvent, DaemonState, SinkInfo, SongInfo,
-    recv_message, send_message,
+    recv_message, send_message, socket_path, ClientCommand, DaemonEvent, DaemonState, SinkInfo,
+    SongInfo,
 };
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -16,9 +17,9 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 #[cfg(feature = "transcriber")]
-use crate::textinput::TextInput;
-#[cfg(feature = "transcriber")]
 use crate::protocol::WordDetectorStatus;
+#[cfg(feature = "transcriber")]
+use crate::textinput::TextInput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
@@ -77,8 +78,8 @@ pub struct ClientApp {
 
 impl ClientApp {
     fn new(mut stream: UnixStream) -> Result<Self> {
-        let event: DaemonEvent = recv_message(&mut stream)
-            .context("Failed to receive initial state from daemon")?;
+        let event: DaemonEvent =
+            recv_message(&mut stream).context("Failed to receive initial state from daemon")?;
         let state = match event {
             DaemonEvent::State(s) => s,
             _ => anyhow::bail!("Expected State event from daemon, got {:?}", event),
@@ -127,8 +128,11 @@ impl ClientApp {
                                 "Client received State: detector_status={:?}",
                                 s.word_detector_status
                             ));
-                            if let WordDetectorStatus::DownloadFailed(ref msg) = s.word_detector_status {
-                                self.status_message = Some(format!("Model download failed: {}", msg));
+                            if let WordDetectorStatus::DownloadFailed(ref msg) =
+                                s.word_detector_status
+                            {
+                                self.status_message =
+                                    Some(format!("Model download failed: {}", msg));
                             }
                         }
                         self.state = s;
@@ -265,20 +269,17 @@ impl ClientApp {
                                 }
                             }
                             KeyCode::Down => {
-                                if !input_sinks.is_empty()
-                                    && selected < input_sinks.len() - 1
-                                {
+                                if !input_sinks.is_empty() && selected < input_sinks.len() - 1 {
                                     selected += 1;
                                 }
                             }
                             KeyCode::Enter => {
                                 if let Some(sink) = input_sinks.get(selected) {
                                     self.detector_source_node = Some(sink.id);
-                                    self.detector_source_description = Some(sink.description.clone());
+                                    self.detector_source_description =
+                                        Some(sink.description.clone());
                                     self.transcriber_overlay =
-                                        Some(TranscriberOverlay::SelectOutput {
-                                            selected: 0,
-                                        });
+                                        Some(TranscriberOverlay::SelectOutput { selected: 0 });
                                     return;
                                 }
                             }
@@ -301,17 +302,18 @@ impl ClientApp {
                                 }
                             }
                             KeyCode::Down => {
-                                if !output_sinks.is_empty()
-                                    && selected < output_sinks.len() - 1
-                                {
+                                if !output_sinks.is_empty() && selected < output_sinks.len() - 1 {
                                     selected += 1;
                                 }
                             }
                             KeyCode::Enter => {
                                 if let Some(sink) = output_sinks.get(selected) {
-                                    self.detector_output_description = Some(sink.description.clone());
+                                    self.detector_output_description =
+                                        Some(sink.description.clone());
                                     // Select this output sink in the main app
-                                    if let Some(idx) = self.state.sinks.iter().position(|s| s.id == sink.id) {
+                                    if let Some(idx) =
+                                        self.state.sinks.iter().position(|s| s.id == sink.id)
+                                    {
                                         self.send_command(ClientCommand::SelectSink(idx));
                                     }
                                     self.transcriber_overlay =
@@ -332,10 +334,7 @@ impl ClientApp {
                                 if !input.is_empty() {
                                     let word = input.as_str().to_string();
                                     self.transcriber_overlay =
-                                        Some(TranscriberOverlay::PickSong {
-                                            word,
-                                            selected: 0,
-                                        });
+                                        Some(TranscriberOverlay::PickSong { word, selected: 0 });
                                     return;
                                 }
                             }
@@ -347,13 +346,9 @@ impl ClientApp {
                             }
                             _ => {}
                         }
-                        self.transcriber_overlay =
-                            Some(TranscriberOverlay::EnterWord { input });
+                        self.transcriber_overlay = Some(TranscriberOverlay::EnterWord { input });
                     }
-                    Some(TranscriberOverlay::PickSong {
-                        word,
-                        mut selected,
-                    }) => {
+                    Some(TranscriberOverlay::PickSong { word, mut selected }) => {
                         match key.code {
                             KeyCode::Up => {
                                 if selected > 0 {
@@ -372,20 +367,25 @@ impl ClientApp {
                                     self.send_command(ClientCommand::AddWordMapping {
                                         word: word.clone(),
                                         song_index: selected,
-                                        source_description: self.detector_source_description.clone().unwrap_or_default(),
-                                        output_description: self.detector_output_description.clone().unwrap_or_default(),
+                                        source_description: self
+                                            .detector_source_description
+                                            .clone()
+                                            .unwrap_or_default(),
+                                        output_description: self
+                                            .detector_output_description
+                                            .clone()
+                                            .unwrap_or_default(),
                                     });
                                     // Start the detector with the selected source
                                     if let Some(node_id) = self.detector_source_node {
-                                        self.send_command(
-                                            ClientCommand::StartWordDetector(node_id),
-                                        );
+                                        self.send_command(ClientCommand::StartWordDetector(
+                                            node_id,
+                                        ));
                                     }
                                     self.transcriber_overlay = None;
                                     self.status_message = Some(format!(
                                         "Mapped \"{}\" -> {}",
-                                        word,
-                                        self.state.songs[selected].name
+                                        word, self.state.songs[selected].name
                                     ));
                                     return;
                                 }
@@ -454,7 +454,11 @@ impl ClientApp {
             self.activate();
         }
         #[cfg(feature = "transcriber")]
-        if self.layout.word_detector_button_area.contains((col, row).into()) {
+        if self
+            .layout
+            .word_detector_button_area
+            .contains((col, row).into())
+        {
             self.focus = Panel::WordDetectorButton;
             self.activate();
             return;
@@ -551,13 +555,11 @@ impl ClientApp {
             }
             Panel::AudioFx => match self.selected_fx {
                 0 => {
-                    self.state.comfort_noise =
-                        (self.state.comfort_noise - 0.005).clamp(0.0, 0.05);
+                    self.state.comfort_noise = (self.state.comfort_noise - 0.005).clamp(0.0, 0.05);
                     self.send_command(ClientCommand::SetComfortNoise(self.state.comfort_noise));
                 }
                 1 => {
-                    self.state.eq_mid_boost =
-                        (self.state.eq_mid_boost - 0.1).clamp(0.0, 3.0);
+                    self.state.eq_mid_boost = (self.state.eq_mid_boost - 0.1).clamp(0.0, 3.0);
                     self.send_command(ClientCommand::SetEqMidBoost(self.state.eq_mid_boost));
                 }
                 _ => {}
@@ -574,13 +576,11 @@ impl ClientApp {
             }
             Panel::AudioFx => match self.selected_fx {
                 0 => {
-                    self.state.comfort_noise =
-                        (self.state.comfort_noise + 0.005).clamp(0.0, 0.05);
+                    self.state.comfort_noise = (self.state.comfort_noise + 0.005).clamp(0.0, 0.05);
                     self.send_command(ClientCommand::SetComfortNoise(self.state.comfort_noise));
                 }
                 1 => {
-                    self.state.eq_mid_boost =
-                        (self.state.eq_mid_boost + 0.1).clamp(0.0, 3.0);
+                    self.state.eq_mid_boost = (self.state.eq_mid_boost + 0.1).clamp(0.0, 3.0);
                     self.send_command(ClientCommand::SetEqMidBoost(self.state.eq_mid_boost));
                 }
                 _ => {}
@@ -688,13 +688,11 @@ impl ClientApp {
             }
             WordDetectorStatus::Ready => {
                 // Open source selection overlay
-                self.transcriber_overlay =
-                    Some(TranscriberOverlay::SelectSource { selected: 0 });
+                self.transcriber_overlay = Some(TranscriberOverlay::SelectSource { selected: 0 });
             }
             WordDetectorStatus::Running => {
                 // Open overlay to add more mappings or stop
-                self.transcriber_overlay =
-                    Some(TranscriberOverlay::SelectSource { selected: 0 });
+                self.transcriber_overlay = Some(TranscriberOverlay::SelectSource { selected: 0 });
             }
         }
     }
@@ -713,9 +711,7 @@ impl ClientApp {
                 if let Some(&(global_idx, _)) = bindings.get(self.selected_word_binding) {
                     drop(bindings);
                     self.send_command(ClientCommand::RemoveWordMapping(global_idx));
-                    if self.selected_word_binding > 0
-                        && self.selected_word_binding >= count - 1
-                    {
+                    if self.selected_word_binding > 0 && self.selected_word_binding >= count - 1 {
                         self.selected_word_binding -= 1;
                     }
                 }
@@ -767,7 +763,8 @@ impl ClientApp {
 
 fn connect_to_daemon() -> Result<UnixStream> {
     let path = socket_path();
-    UnixStream::connect(&path).with_context(|| format!("Cannot connect to daemon at {}", path.display()))
+    UnixStream::connect(&path)
+        .with_context(|| format!("Cannot connect to daemon at {}", path.display()))
 }
 
 fn spawn_daemon() -> Result<()> {
@@ -832,35 +829,58 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
     Ok(())
 }
 
+
+
 fn run_tui(app: &mut ClientApp) -> Result<()> {
-    let original_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = terminal::disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            terminal::LeaveAlternateScreen,
-            DisableMouseCapture
-        );
-        original_hook(info);
-    }));
+    // let original_hook = std::panic::take_hook();
+    // std::panic::set_hook(Box::new(move |info| {
+    //     let _ = terminal::disable_raw_mode();
+    //     let _ = execute!(
+    //         io::stdout(),
+    //         terminal::LeaveAlternateScreen,
+    //         DisableMouseCapture
+    //     );
+    //     original_hook(info);
+    // }));
 
-    let mut terminal = setup_terminal()?;
+    // let mut terminal = setup_terminal()?;
 
-    loop {
-        terminal.draw(|f| crate::ui::draw(f, app))?;
+    ratatui::run(|terminal| {
+        
+        loop {
+            if let Err(err) = terminal.draw(|f| crate::ui::draw(f, app)) {
+                return Err(anyhow::anyhow!("fail to init draw on terminal: #{err}"));
+            }
 
-        if let Some(ev) = crate::event::poll_event(Duration::from_millis(50)) {
-            app.handle_event(ev);
+            if let Some(ev) = crate::event::poll_event(Duration::from_millis(50)) {
+                app.handle_event(ev);
+            }
+
+            app.poll_daemon_events();
+
+            if app.should_quit {
+                break;
+            }
         }
 
-        app.poll_daemon_events();
+        Ok(())
+    })?;
 
-        if app.should_quit {
-            break;
-        }
-    }
+    // loop {
+    //     terminal.draw(|f| crate::ui::draw(f, app))?;
 
-    restore_terminal(&mut terminal)?;
+    //     if let Some(ev) = crate::event::poll_event(Duration::from_millis(50)) {
+    //         app.handle_event(ev);
+    //     }
+
+    //     app.poll_daemon_events();
+
+    //     if app.should_quit {
+    //         break;
+    //     }
+    // }
+
+    // restore_terminal(&mut terminal)?;
     Ok(())
 }
 
@@ -870,8 +890,8 @@ pub fn send_stop() -> Result<()> {
     // Must read the initial State the daemon sends on connect,
     // otherwise the daemon's handle_new_client bails before spawning
     // the reader thread and our Quit command is never processed.
-    let _initial: DaemonEvent = recv_message(&mut stream)
-        .context("Failed to receive initial state from daemon")?;
+    let _initial: DaemonEvent =
+        recv_message(&mut stream).context("Failed to receive initial state from daemon")?;
     send_message(&mut stream, &ClientCommand::Quit)?;
     println!("Sent stop signal to daemon.");
     Ok(())

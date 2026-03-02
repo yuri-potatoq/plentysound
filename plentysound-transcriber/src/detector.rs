@@ -95,6 +95,7 @@ pub fn run_detector(
     let model = Model::new(model_path).context("Failed to load Vosk model")?;
     log("Vosk model loaded");
 
+
     // Deduplicate keywords for grammar
     let mut unique_keywords: Vec<String> = Vec::new();
     for kw in keywords {
@@ -136,8 +137,8 @@ pub fn run_detector(
     )?;
 
     // Raw audio buffer shared between PipeWire callback and timer.
-    let audio_buf: std::sync::Arc<std::sync::Mutex<Vec<i16>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let audio_buf =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<i16>::new()));
     let audio_buf_pw = audio_buf.clone();
 
     let _listener = stream

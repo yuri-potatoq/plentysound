@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-ratatui = "0.29"
+ratatui = "0.30"
 symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
 pipewire = "0.8"
 anyhow = "1"
@@ -17,11 +17,11 @@ plentysound-transcriber = { path = "../plentysound-transcriber", optional = true
 
 # Platform-specific dependencies to avoid Windows deps on Linux
 [target.'cfg(not(windows))'.dependencies]
-crossterm = { version = "0.28", default-features = false, features = ["bracketed-paste", "events"] }
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events"] }
 ureq = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-crossterm = "0.28"
+crossterm = "0.29"
 ureq = { version = "3", optional = true }
 
 [features]

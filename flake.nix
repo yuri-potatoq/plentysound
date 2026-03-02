@@ -151,7 +151,7 @@
             # };
           };
 
-          devShells.default = (crane.mkLib pkgs).overrideToolchain(devToolchain).devShell {
+          devShells.default = ((crane.mkLib pkgs).overrideToolchain devToolchain).devShell {
             checks = {
               inherit plentysound;
             };

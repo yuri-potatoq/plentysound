@@ -1,0 +1,12 @@
+pub mod app;
+pub mod audio;
+pub mod client;
+pub mod daemon;
+pub mod event;
+pub mod filebrowser;
+pub mod log;
+pub mod pipewire;
+pub mod protocol;
+pub mod textinput;
+pub mod tray;
+pub mod ui;
