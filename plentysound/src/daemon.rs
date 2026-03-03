@@ -1,8 +1,5 @@
 use crate::app::DaemonApp;
-use crate::protocol::{
-    self, recv_message, send_message, socket_path, ClientCommand, DaemonEvent, PlentyAPI,
-    PlentyGlobalAPI,
-};
+use crate::protocol::{socket_path, ClientCommand, DaemonEvent, PlentyAPI, PlentyGlobalAPI};
 use anyhow::{Context, Result};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -170,23 +167,13 @@ fn handle_new_client(
     let snapshot = app.snapshot();
     let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
 
-    // Use blocking mode for daemon - reader thread will wait for commands
-    let api = Arc::new(PlentyGlobalAPI::new_blocking(stream));
+    let api = Arc::new(PlentyGlobalAPI::new(stream));
     let reader_api = Arc::clone(&api);
     let write_api = Arc::clone(&api);
-    // let mut write_stream = match stream.try_clone() {
-    //     Ok(s) => s,
-    //     Err(_) => return,
-    // };
-
-    // Send initial state
-    // if send_message(&mut write_stream, &DaemonEvent::State(snapshot)).is_err() {
-    //     return;
-    // }
 
     if reader_api
+        .blocking()
         .send_daemon_event(DaemonEvent::State(snapshot))
-        .context("fail to send initi state")
         .is_err()
     {
         return;
@@ -194,22 +181,10 @@ fn handle_new_client(
 
     client_senders.lock().unwrap().push(event_tx);
 
-    // Reader thread
     let read_cmd_tx = cmd_tx.clone();
-
     std::thread::spawn(move || {
-        // let mut read_stream = stream;
-        // read_stream.set_nonblocking(false).ok();
         loop {
-            // match recv_message::<ClientCommand>(&mut read_stream) {
-            //     Ok(cmd) => {
-            //         if read_cmd_tx.send(cmd).is_err() {
-            //             break;
-            //         }
-            //     }
-            //     Err(_) => break,
-            // }
-            match reader_api.get_client_command() {
+            match reader_api.blocking().get_client_command() {
                 Ok(Some(cmd)) => {
                     if read_cmd_tx.send(cmd).is_err() {
                         break;
@@ -220,14 +195,10 @@ fn handle_new_client(
         }
     });
 
-    // Writer thread
     std::thread::spawn(move || {
         for event in event_rx {
             let is_shutdown = matches!(event, DaemonEvent::Shutdown);
-            // if send_message(&mut write_stream, &event).is_err() {
-            //     break;
-            // }
-            if write_api.send_daemon_event(event).is_err() {
+            if write_api.blocking().send_daemon_event(event).is_err() {
                 break;
             }
             if is_shutdown {

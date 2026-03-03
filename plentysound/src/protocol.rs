@@ -1,9 +1,23 @@
-use anyhow::Context;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::ffi::os_str::Display;
-use std::io::{sink, Read, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+/// Trait for streams that support blocking mode control and I/O operations
+/// Implemented by UnixStream and mock streams for testing
+pub trait Blockable: Read + Write {
+    /// Set the blocking mode of the stream
+    /// blocking=true: read operations block until data is available
+    /// blocking=false: read operations return WouldBlock if no data
+    fn set_blocking_mode(&mut self, blocking: bool) -> std::io::Result<()>;
+}
+
+#[cfg(unix)]
+impl Blockable for std::os::unix::net::UnixStream {
+    fn set_blocking_mode(&mut self, blocking: bool) -> std::io::Result<()> {
+        self.set_nonblocking(!blocking)
+    }
+}
 
 // TODO: improve protocol message structure. Only better JSON structure to call commands
 #[derive(Serialize, Deserialize, Debug)]
@@ -40,7 +54,7 @@ pub enum ClientCommand {
     ModelDownloadFailed(String),
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SinkInfo {
     pub id: u32,
     pub name: String,
@@ -48,7 +62,7 @@ pub struct SinkInfo {
     pub kind: String, // "Output" or "Input"
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SongInfo {
     pub path: String,
     pub name: String,
@@ -66,7 +80,7 @@ pub enum WordDetectorStatus {
 }
 
 #[cfg(feature = "transcriber")]
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WordMapping {
     pub word: String,
     pub song_name: String,
@@ -77,7 +91,7 @@ pub struct WordMapping {
     pub output_description: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct DaemonState {
     pub sinks: Vec<SinkInfo>,
     pub songs: Vec<SongInfo>,
@@ -95,7 +109,7 @@ pub struct DaemonState {
     pub word_mappings: Vec<WordMapping>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum DaemonEvent {
     State(DaemonState),
     SinksUpdated(Vec<SinkInfo>),
@@ -160,13 +174,59 @@ impl std::error::Error for PlentyAPIError {
     fn description(&self) -> &str {
         match self {
             Self::UnknowError => "PlentyAPIError::UnknowError",
-            Self::FailToReceiveMessage(s) => "PlentyAPIError::FailToReceiveMessage:",
-            Self::FailToSendMessage(s) => "PlentyAPIError::FailToSendMessage",
+            Self::FailToReceiveMessage(_) => "PlentyAPIError::FailToReceiveMessage:",
+            Self::FailToSendMessage(_) => "PlentyAPIError::FailToSendMessage",
         }
     }
 }
 
 pub type PlentyAPIResult<T> = anyhow::Result<T, anyhow::Error>;
+
+/// Manages stream I/O and blocking mode control
+/// Provides a testable abstraction over Unix sockets or any Blockable stream
+pub struct StreamManager<S: Blockable> {
+    stream: Mutex<S>,
+}
+
+impl<S: Blockable> StreamManager<S> {
+    pub fn new(stream: S) -> Self {
+        Self {
+            stream: Mutex::new(stream),
+        }
+    }
+
+    /// Set blocking mode on the underlying stream
+    pub fn set_blocking(&self, blocking: bool) -> std::io::Result<()> {
+        let mut stream = self.stream.lock().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
+        })?;
+        stream.set_blocking_mode(blocking)
+    }
+
+    /// Thread-safe read exact - delegates to underlying stream
+    pub fn read_exact(&self, buf: &mut [u8]) -> std::io::Result<()> {
+        let mut stream = self.stream.lock().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
+        })?;
+        stream.read_exact(buf)
+    }
+
+    /// Thread-safe write all - delegates to underlying stream
+    pub fn write_all(&self, buf: &[u8]) -> std::io::Result<()> {
+        let mut stream = self.stream.lock().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
+        })?;
+        stream.write_all(buf)
+    }
+
+    /// Thread-safe flush - delegates to underlying stream
+    pub fn flush(&self) -> std::io::Result<()> {
+        let mut stream = self.stream.lock().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
+        })?;
+        stream.flush()
+    }
+}
 
 pub trait PlentyAPI {
     // type Result<T> = PlentyAPIResult<T>;
@@ -224,63 +284,59 @@ pub trait PlentyAPI {
     fn stop_word_detector(&self) -> PlentyAPIResult<()>;
 }
 
-pub struct PlentyGlobalAPI<S: Write + Read> {
-    stream: Mutex<S>,
-    blocking_mode: bool,
+pub struct PlentyGlobalAPI<S: Blockable> {
+    stream_manager: Arc<StreamManager<S>>,
 }
 
-impl<S: Write + Read> PlentyGlobalAPI<S> {
-    /// Create API in blocking mode - for daemon reader threads
-    pub fn new_blocking(stream: S) -> Self {
-        Self {
-            stream: Mutex::new(stream),
-            blocking_mode: true,
-        }
-    }
-
-    /// Create API in non-blocking mode - for client polling
-    pub fn new_nonblocking(stream: S) -> Self {
-        Self {
-            stream: Mutex::new(stream),
-            blocking_mode: false,
-        }
-    }
-
-    /// Default constructor (non-blocking for backward compatibility)
+impl<S: Blockable> PlentyGlobalAPI<S> {
     pub fn new(stream: S) -> Self {
-        Self::new_nonblocking(stream)
+        Self {
+            stream_manager: Arc::new(StreamManager::new(stream)),
+        }
     }
 
+    /// Get blocking API - automatically sets stream to blocking mode
+    /// Returns a new wrapper each time, allowing fluent API: api.blocking().send()
+    pub fn blocking(&self) -> BlockingAPI<S> {
+        // Set blocking mode on the underlying stream
+        self.stream_manager.set_blocking(true).ok();
+        BlockingAPI {
+            stream_manager: self.stream_manager.clone(),
+        }
+    }
+
+    /// Get non-blocking API - automatically sets stream to non-blocking mode
+    /// Returns a new wrapper each time, allowing fluent API: api.nonblocking().recv()
+    pub fn nonblocking(&self) -> NonBlockingAPI<S> {
+        // Set non-blocking mode on the underlying stream
+        self.stream_manager.set_blocking(false).ok();
+        NonBlockingAPI {
+            stream_manager: self.stream_manager.clone(),
+        }
+    }
+}
+
+/// Blocking API wrapper - recv methods block until data available
+pub struct BlockingAPI<S: Blockable> {
+    stream_manager: Arc<StreamManager<S>>,
+}
+
+impl<S: Blockable> BlockingAPI<S> {
     fn send_message<T: Serialize>(&self, msg: T) -> std::io::Result<()> {
         let json = serde_json::to_vec(&msg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let len = (json.len() as u32).to_le_bytes();
 
-        let mut stream = self.stream.lock().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
-        })?;
-
-        stream.write_all(&len)?;
-        stream.write_all(&json)?;
-        stream.flush()
+        self.stream_manager.write_all(&len)?;
+        self.stream_manager.write_all(&json)?;
+        self.stream_manager.flush()
     }
 
     fn recv_message<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
-        if self.blocking_mode {
-            self.recv_message_blocking().map(Some)
-        } else {
-            self.recv_message_nonblocking()
-        }
-    }
-
-    fn recv_message_blocking<T: DeserializeOwned>(&self) -> std::io::Result<T> {
         let mut len_buf = [0u8; 4];
-        let mut stream = self.stream.lock().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
-        })?;
 
         // Block until data arrives or connection closes
-        stream.read_exact(&mut len_buf)?;
+        self.stream_manager.read_exact(&mut len_buf)?;
         let len = u32::from_le_bytes(len_buf) as usize;
 
         if len > MAX_PROTOCOL_MESSAGE_SIZE {
@@ -291,20 +347,34 @@ impl<S: Write + Read> PlentyGlobalAPI<S> {
         }
 
         let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf)?;
+        self.stream_manager.read_exact(&mut buf)?;
 
         serde_json::from_slice(&buf)
+            .map(Some)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
+}
 
-    fn recv_message_nonblocking<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
+/// Non-blocking API wrapper - recv methods return None if no data
+pub struct NonBlockingAPI<S: Blockable> {
+    stream_manager: Arc<StreamManager<S>>,
+}
+
+impl<S: Blockable> NonBlockingAPI<S> {
+    fn send_message<T: Serialize>(&self, msg: T) -> std::io::Result<()> {
+        let json = serde_json::to_vec(&msg)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let len = (json.len() as u32).to_le_bytes();
+
+        self.stream_manager.write_all(&len)?;
+        self.stream_manager.write_all(&json)?;
+        self.stream_manager.flush()
+    }
+
+    fn recv_message<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
         let mut len_buf = [0u8; 4];
-        let mut stream = self.stream.lock().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
-        })?;
 
-        // Try to read length, return None if would block
-        match stream.read_exact(&mut len_buf) {
+        match self.stream_manager.read_exact(&mut len_buf) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) => return Err(e),
@@ -320,8 +390,7 @@ impl<S: Write + Read> PlentyGlobalAPI<S> {
 
         let mut buf = vec![0u8; len];
 
-        // Try to read payload, return None if would block
-        match stream.read_exact(&mut buf) {
+        match self.stream_manager.read_exact(&mut buf) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
             Err(e) => return Err(e),
@@ -393,7 +462,7 @@ macro_rules! impl_api_methods {
     };
 }
 
-impl<S: Write + Read> PlentyAPI for PlentyGlobalAPI<S> {
+impl<S: Blockable> PlentyAPI for BlockingAPI<S> {
     impl_api_methods! {
         // receivers, always no params
         get_state -> DaemonState;
@@ -419,15 +488,15 @@ impl<S: Write + Read> PlentyAPI for PlentyGlobalAPI<S> {
 
     #[cfg(feature = "transcriber")]
     impl_api_methods! {
-        // Transcriber commands - no params
+        // transcriber commands - no params
         start_model_download :: StartModelDownload;
         stop_word_detector :: StopWordDetector;
 
-        // Transcriber commands - tuple params
+        // transcriber commands - tuple params
         start_word_detector(node_id: u32) :: StartWordDetector;
         remove_word_mapping(mapping_id: usize) :: RemoveWordMapping;
 
-        // Transcriber commands - struct params
+        // transcriber commands - struct params
         add_word_mapping {
             word: String,
             song_index: usize,
@@ -437,58 +506,47 @@ impl<S: Write + Read> PlentyAPI for PlentyGlobalAPI<S> {
     }
 }
 
-// fn connect_to_daemon() -> Result<UnixStream> {
-//     let path = socket_path();
-//     UnixStream::connect(&path)
-//         .with_context(|| format!("Cannot connect to daemon at {}", path.display()))
-// }
+impl<S: Blockable> PlentyAPI for NonBlockingAPI<S> {
+    impl_api_methods! {
+        // receivers, always no params
+        get_state -> DaemonState;
+        get_daemon_event -> DaemonEvent;
+        get_client_command -> ClientCommand;
 
-// pub fn run_or_start() -> Result<()> {
-//     // Try connecting to existing daemon
-//     let stream = match connect_to_daemon() {
-//         Ok(s) => s,
-//         Err(_) => {
-//             // No daemon running, spawn one
-//             spawn_daemon()?;
-//             // Wait for socket to appear
-//             let path = socket_path();
-//             let mut connected = None;
-//             for _ in 0..50 {
-//                 std::thread::sleep(Duration::from_millis(100));
-//                 if let Ok(s) = UnixStream::connect(&path) {
-//                     connected = Some(s);
-//                     break;
-//                 }
-//             }
-//             connected.context("Daemon did not start in time")?
-//         }
-//     };
+        // sender, no params
+        play :: Play;
+        refresh_sinks :: RefreshSinks;
+        quit :: Quit;
 
-//     let mut app = ClientApp::new(stream)?;
-//     run_tui(&mut app)
-// }
-
-pub fn send_message<T: Serialize>(stream: &mut impl Write, msg: &T) -> std::io::Result<()> {
-    let json =
-        serde_json::to_vec(msg).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    let len = (json.len() as u32).to_le_bytes();
-    stream.write_all(&len)?;
-    stream.write_all(&json)?;
-    stream.flush()
-}
-
-pub fn recv_message<T: DeserializeOwned>(stream: &mut impl Read) -> std::io::Result<T> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len > 16 * 1024 * 1024 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "message too large",
-        ));
+        // senders, tuple-style params
+        send_state(state: DaemonState);
+        send_daemon_event(event: DaemonEvent);
+        select_sink(sink_id: usize) :: SelectSink;
+        select_song(song_id: usize) :: SelectSong;
+        set_volume(value: f32) :: SetVolume;
+        set_comfort_noise(value: f32) :: SetComfortNoise;
+        set_eq_mid_boost(value: f32) :: SetEqMidBoost;
+        add_song(song_id: String) :: AddSong;
+        remove_song(song_id: usize) :: RemoveSong;
     }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf)?;
-    serde_json::from_slice(&buf)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+
+    #[cfg(feature = "transcriber")]
+    impl_api_methods! {
+        // transcriber commands - no params
+        start_model_download :: StartModelDownload;
+        stop_word_detector :: StopWordDetector;
+
+        // transcriber commands - tuple params
+        start_word_detector(node_id: u32) :: StartWordDetector;
+        remove_word_mapping(mapping_id: usize) :: RemoveWordMapping;
+
+        // transcriber commands - struct params
+        add_word_mapping {
+            word: String,
+            song_index: usize,
+            source_description: String,
+            output_description: String
+        } -> AddWordMapping;
+    }
 }
+

@@ -1,9 +1,8 @@
 use crate::filebrowser::FileBrowser;
 use crate::protocol::{
-    recv_message, send_message, socket_path, ClientCommand, DaemonEvent, DaemonState, PlentyAPI,
-    PlentyGlobalAPI, SinkInfo, SongInfo,
+    socket_path, DaemonEvent, DaemonState, PlentyAPI, PlentyGlobalAPI, SinkInfo, SongInfo,
 };
-use crate::{log, protocol};
+use crate::protocol;
 use anyhow::{Context, Result};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, MouseButton, MouseEvent,
@@ -811,13 +810,10 @@ fn spawn_daemon() -> Result<()> {
 }
 
 pub fn run_or_start() -> Result<()> {
-    // Try connecting to existing daemon
-    let mut stream = match connect_to_daemon() {
+    let stream = match connect_to_daemon() {
         Ok(s) => s,
         Err(_) => {
-            // No daemon running, spawn one
             spawn_daemon()?;
-            // Wait for socket to appear
             let path = socket_path();
             let mut connected = None;
             for _ in 0..50 {
@@ -831,24 +827,19 @@ pub fn run_or_start() -> Result<()> {
         }
     };
 
-    // IMPORTANT: Receive initial state in BLOCKING mode
-    // The daemon sends State immediately upon connection
-    // We must read it before switching to non-blocking mode
-    stream.set_nonblocking(false)?;
-    let initial_event: DaemonEvent = recv_message(&mut stream)
+    let api = PlentyGlobalAPI::new(stream);
+
+    let initial_event = api
+        .blocking()
+        .get_daemon_event()
         .context("Failed to receive initial state from daemon")?;
 
     let state = match initial_event {
-        DaemonEvent::State(s) => s,
+        Some(DaemonEvent::State(s)) => s,
         other => anyhow::bail!("Expected State event from daemon, got {:?}", other),
     };
 
-    // NOW switch to non-blocking mode for polling
-    stream.set_nonblocking(true)?;
-    let api = PlentyGlobalAPI::new_nonblocking(stream);
-
-    // Create app with the initial state
-    let mut app = ClientApp::new_with_state(Box::new(api), state)?;
+    let mut app = ClientApp::new_with_state(Box::new(api.nonblocking()), state)?;
     run_tui(&mut app)
 }
 
@@ -925,14 +916,21 @@ fn run_tui(app: &mut ClientApp) -> Result<()> {
 }
 
 pub fn send_stop() -> Result<()> {
-    let mut stream = connect_to_daemon().context("No daemon is running")?;
-    stream.set_nonblocking(false)?;
+    let stream = connect_to_daemon().context("No daemon is running")?;
+    let api = PlentyGlobalAPI::new(stream);
+
     // Must read the initial State the daemon sends on connect,
     // otherwise the daemon's handle_new_client bails before spawning
     // the reader thread and our Quit command is never processed.
-    let _initial: DaemonEvent =
-        recv_message(&mut stream).context("Failed to receive initial state from daemon")?;
-    send_message(&mut stream, &ClientCommand::Quit)?;
+    let _initial = api
+        .blocking()
+        .get_daemon_event()
+        .context("Failed to receive initial state from daemon")?;
+
+    api.blocking()
+        .quit()
+        .context("Failed to send quit command")?;
+
     println!("Sent stop signal to daemon.");
     Ok(())
 }
