@@ -3,13 +3,13 @@ use crate::protocol::{
     socket_path, DaemonEvent, DaemonState, PlentyAPI, PlentyGlobalAPI, SinkInfo, SongInfo,
 };
 use crate::protocol;
+use crate::ui::interaction::InteractionManager;
 use anyhow::{Context, Result};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, MouseButton, MouseEvent,
     MouseEventKind,
 };
 use crossterm::{execute, terminal};
-use ratatui::layout::Rect;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -31,19 +31,6 @@ pub enum Panel {
     Songs,
     #[cfg(feature = "transcriber")]
     WordBindings,
-}
-
-#[derive(Default, Clone, Copy)]
-pub struct AppLayout {
-    pub sinks_area: Rect,
-    pub volume_area: Rect,
-    pub audio_fx_area: Rect,
-    pub add_button_area: Rect,
-    #[cfg(feature = "transcriber")]
-    pub word_detector_button_area: Rect,
-    pub songs_area: Rect,
-    #[cfg(feature = "transcriber")]
-    pub word_bindings_area: Rect,
 }
 
 #[cfg(feature = "transcriber")]
@@ -69,9 +56,11 @@ pub struct ClientApp {
     pub detector_output_description: Option<String>,
     #[cfg(feature = "transcriber")]
     pub selected_word_binding: usize,
-    pub layout: AppLayout,
     pub should_quit: bool,
     pub status_message: Option<String>,
+
+    // UI interaction state - rebuilt every frame
+    pub interaction: InteractionManager,
 
     protocol_api: Box<dyn protocol::PlentyAPI>,
 }
@@ -96,9 +85,9 @@ impl ClientApp {
             detector_output_description: None,
             #[cfg(feature = "transcriber")]
             selected_word_binding: 0,
-            layout: AppLayout::default(),
             should_quit: false,
             status_message: None,
+            interaction: InteractionManager::new(),
             protocol_api,
         })
     }
@@ -388,84 +377,69 @@ impl ClientApp {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        use crate::ui::interaction::InteractionRegion;
+
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return;
         }
 
-        let col = mouse.column;
-        let row = mouse.row;
+        let Some((region, hit)) = self.interaction.hit_test(mouse.column, mouse.row) else {
+            return;
+        };
 
-        if self.layout.sinks_area.contains((col, row).into()) {
-            self.focus = Panel::Sinks;
-            let inner_y = row.saturating_sub(self.layout.sinks_area.y + 1);
-            let idx = inner_y as usize;
-            if idx < self.state.sinks.len() {
-                self.protocol_api.select_sink(idx).unwrap();
+        match region {
+            InteractionRegion::Sinks => {
+                self.focus = Panel::Sinks;
+                let idx = hit.inner_y as usize;
+                if idx < self.state.sinks.len() {
+                    self.protocol_api.select_sink(idx).unwrap();
+                }
             }
-        } else if self.layout.volume_area.contains((col, row).into()) {
-            self.focus = Panel::Volume;
-            let inner_x = col.saturating_sub(self.layout.volume_area.x + 1);
-            let inner_width = self.layout.volume_area.width.saturating_sub(2);
-            if inner_width > 0 {
-                let vol = (inner_x as f32 / inner_width as f32 * 5.0).clamp(0.0, 5.0);
+            InteractionRegion::Volume => {
+                self.focus = Panel::Volume;
+                let vol = (hit.relative_x * 5.0).clamp(0.0, 5.0);
                 self.state.volume = vol;
                 self.protocol_api.set_volume(vol).unwrap();
             }
-        } else if self.layout.audio_fx_area.contains((col, row).into()) {
-            self.focus = Panel::AudioFx;
-            let inner_y = row.saturating_sub(self.layout.audio_fx_area.y + 1);
-            let inner_x = col.saturating_sub(self.layout.audio_fx_area.x + 1);
-            let inner_width = self.layout.audio_fx_area.width.saturating_sub(2);
-            if inner_y < 2 {
-                self.selected_fx = inner_y as usize;
-                if inner_width > 0 {
-                    let ratio = inner_x as f32 / inner_width as f32;
-                    match self.selected_fx {
-                        0 => {
-                            let v = (ratio * 0.05).clamp(0.0, 0.05);
-                            self.state.comfort_noise = v;
-                            self.protocol_api.set_comfort_noise(v).unwrap();
-                        }
-                        1 => {
-                            let v = (ratio * 3.0).clamp(0.0, 3.0);
-                            self.state.eq_mid_boost = v;
-                            self.protocol_api.set_eq_mid_boost(v).unwrap();
-                        }
-                        _ => {}
-                    }
+            InteractionRegion::AudioFx => {
+                self.focus = Panel::AudioFx;
+                self.selected_fx = hit.inner_y as usize;
+                if hit.inner_y == 0 {
+                    // Noise control
+                    let val = (hit.relative_x * 0.05).clamp(0.0, 0.05);
+                    self.state.comfort_noise = val;
+                    self.protocol_api.set_comfort_noise(val).unwrap();
+                } else if hit.inner_y == 1 {
+                    // EQ control
+                    let val = (hit.relative_x * 3.0).clamp(0.0, 3.0);
+                    self.state.eq_mid_boost = val;
+                    self.protocol_api.set_eq_mid_boost(val).unwrap();
                 }
             }
-        } else if self.layout.add_button_area.contains((col, row).into()) {
-            self.focus = Panel::AddButton;
-            self.activate();
-        }
-        #[cfg(feature = "transcriber")]
-        if self
-            .layout
-            .word_detector_button_area
-            .contains((col, row).into())
-        {
-            self.focus = Panel::WordDetectorButton;
-            self.activate();
-            return;
-        }
-        #[cfg(feature = "transcriber")]
-        if self.layout.word_bindings_area.contains((col, row).into()) {
-            self.focus = Panel::WordBindings;
-            let inner_y = row.saturating_sub(self.layout.word_bindings_area.y + 1);
-            let bindings = self.bindings_for_selected_song();
-            if !bindings.is_empty() {
-                self.selected_word_binding = (inner_y as usize).min(bindings.len() - 1);
+            InteractionRegion::AddButton => {
+                self.focus = Panel::AddButton;
+                self.file_browser = Some(FileBrowser::new());
             }
-            return;
-        }
-        if self.layout.songs_area.contains((col, row).into()) {
-            self.focus = Panel::Songs;
-            let inner_y = row.saturating_sub(self.layout.songs_area.y + 1);
-            let idx = inner_y as usize;
-            if !self.state.songs.is_empty() && idx < self.state.songs.len() {
-                self.protocol_api.select_song(idx).unwrap();
-                self.protocol_api.play().unwrap();
+            InteractionRegion::Songs => {
+                self.focus = Panel::Songs;
+                let idx = hit.inner_y as usize;
+                if idx < self.state.songs.len() {
+                    self.protocol_api.select_song(idx).unwrap();
+                    self.protocol_api.play().unwrap();
+                }
+            }
+            #[cfg(feature = "transcriber")]
+            InteractionRegion::WordDetectorButton => {
+                self.focus = Panel::WordDetectorButton;
+                self.activate();
+            }
+            #[cfg(feature = "transcriber")]
+            InteractionRegion::WordBindings => {
+                self.focus = Panel::WordBindings;
+                let bindings = self.bindings_for_selected_song();
+                if !bindings.is_empty() {
+                    self.selected_word_binding = (hit.inner_y as usize).min(bindings.len() - 1);
+                }
             }
         }
     }
