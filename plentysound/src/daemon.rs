@@ -1,5 +1,8 @@
 use crate::app::DaemonApp;
-use crate::protocol::{socket_path, ClientCommand, DaemonEvent, recv_message, send_message};
+use crate::protocol::{
+    self, recv_message, send_message, socket_path, ClientCommand, DaemonEvent, PlentyAPI,
+    PlentyGlobalAPI,
+};
 use anyhow::{Context, Result};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -72,7 +75,10 @@ pub fn run_daemon() -> Result<()> {
         while let Ok(cmd) = cmd_rx.try_recv() {
             crate::log::log_info(&format!("Processing command: {:?}", cmd));
             let events = app.apply_command(cmd);
-            crate::log::log_info(&format!("Command produced {} events, broadcasting", events.len()));
+            crate::log::log_info(&format!(
+                "Command produced {} events, broadcasting",
+                events.len()
+            ));
             for event in &events {
                 if matches!(event, DaemonEvent::Shutdown) {
                     shutdown.store(true, Ordering::SeqCst);
@@ -89,11 +95,14 @@ pub fn run_daemon() -> Result<()> {
             let mut autostarted = false;
             #[cfg(feature = "transcriber")]
             {
-                let has_sinks_update = pw_events.iter().any(|e| matches!(e, DaemonEvent::SinksUpdated(_)));
+                let has_sinks_update = pw_events
+                    .iter()
+                    .any(|e| matches!(e, DaemonEvent::SinksUpdated(_)));
                 if has_sinks_update {
                     let was_running = app.word_detector_status == WordDetectorStatus::Running;
                     app.try_autostart_detector();
-                    autostarted = !was_running && app.word_detector_status == WordDetectorStatus::Running;
+                    autostarted =
+                        !was_running && app.word_detector_status == WordDetectorStatus::Running;
                 }
             }
             for event in &pw_events {
@@ -113,17 +122,14 @@ pub fn run_daemon() -> Result<()> {
                 download_spawned = true;
                 crate::log::log_info("Spawning model download thread");
                 let dl_cmd_tx = cmd_tx.clone();
-                std::thread::spawn(move || {
-                    match download_model() {
-                        Ok(()) => {
-                            crate::log::log_info("Download thread: sending ModelDownloadComplete");
-                            let _ = dl_cmd_tx.send(ClientCommand::ModelDownloadComplete);
-                        }
-                        Err(e) => {
-                            crate::log::log_error(&format!("Download thread failed: {e:#}"));
-                            let _ = dl_cmd_tx
-                                .send(ClientCommand::ModelDownloadFailed(e.to_string()));
-                        }
+                std::thread::spawn(move || match download_model() {
+                    Ok(()) => {
+                        crate::log::log_info("Download thread: sending ModelDownloadComplete");
+                        let _ = dl_cmd_tx.send(ClientCommand::ModelDownloadComplete);
+                    }
+                    Err(e) => {
+                        crate::log::log_error(&format!("Download thread failed: {e:#}"));
+                        let _ = dl_cmd_tx.send(ClientCommand::ModelDownloadFailed(e.to_string()));
                     }
                 });
             }
@@ -164,13 +170,25 @@ fn handle_new_client(
     let snapshot = app.snapshot();
     let (event_tx, event_rx) = mpsc::channel::<DaemonEvent>();
 
-    let mut write_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
+    // Use blocking mode for daemon - reader thread will wait for commands
+    let api = Arc::new(PlentyGlobalAPI::new_blocking(stream));
+    let reader_api = Arc::clone(&api);
+    let write_api = Arc::clone(&api);
+    // let mut write_stream = match stream.try_clone() {
+    //     Ok(s) => s,
+    //     Err(_) => return,
+    // };
 
     // Send initial state
-    if send_message(&mut write_stream, &DaemonEvent::State(snapshot)).is_err() {
+    // if send_message(&mut write_stream, &DaemonEvent::State(snapshot)).is_err() {
+    //     return;
+    // }
+
+    if reader_api
+        .send_daemon_event(DaemonEvent::State(snapshot))
+        .context("fail to send initi state")
+        .is_err()
+    {
         return;
     }
 
@@ -178,17 +196,26 @@ fn handle_new_client(
 
     // Reader thread
     let read_cmd_tx = cmd_tx.clone();
+
     std::thread::spawn(move || {
-        let mut read_stream = stream;
-        read_stream.set_nonblocking(false).ok();
+        // let mut read_stream = stream;
+        // read_stream.set_nonblocking(false).ok();
         loop {
-            match recv_message::<ClientCommand>(&mut read_stream) {
-                Ok(cmd) => {
+            // match recv_message::<ClientCommand>(&mut read_stream) {
+            //     Ok(cmd) => {
+            //         if read_cmd_tx.send(cmd).is_err() {
+            //             break;
+            //         }
+            //     }
+            //     Err(_) => break,
+            // }
+            match reader_api.get_client_command() {
+                Ok(Some(cmd)) => {
                     if read_cmd_tx.send(cmd).is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+                _ => break,
             }
         }
     });
@@ -197,7 +224,10 @@ fn handle_new_client(
     std::thread::spawn(move || {
         for event in event_rx {
             let is_shutdown = matches!(event, DaemonEvent::Shutdown);
-            if send_message(&mut write_stream, &event).is_err() {
+            // if send_message(&mut write_stream, &event).is_err() {
+            //     break;
+            // }
+            if write_api.send_daemon_event(event).is_err() {
                 break;
             }
             if is_shutdown {
@@ -278,16 +308,15 @@ fn download_model() -> anyhow::Result<()> {
         .with_context(|| format!("Failed to create model directory: {}", model_dir.display()))?;
 
     // Query GitHub API for latest release
-    let api_url = format!(
-        "https://api.github.com/repos/{MODEL_REPO}/releases/latest"
-    );
+    let api_url = format!("https://api.github.com/repos/{MODEL_REPO}/releases/latest");
     crate::log::log_info(&format!("Querying GitHub API: {}", api_url));
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(std::time::Duration::from_secs(120)))
             .build(),
     );
-    let body = agent.get(&api_url)
+    let body = agent
+        .get(&api_url)
         .header("Accept", "application/vnd.github.v3+json")
         .header("User-Agent", "plentysound")
         .call()
@@ -297,8 +326,8 @@ fn download_model() -> anyhow::Result<()> {
         .context("Failed to read GitHub releases response")?;
     crate::log::log_info(&format!("GitHub API response length: {} bytes", body.len()));
 
-    let response: serde_json::Value = serde_json::from_str(&body)
-        .context("Failed to parse GitHub releases response")?;
+    let response: serde_json::Value =
+        serde_json::from_str(&body).context("Failed to parse GitHub releases response")?;
 
     // Find the matching asset
     let assets = response["assets"]
@@ -313,12 +342,11 @@ fn download_model() -> anyhow::Result<()> {
 
     let asset = assets
         .iter()
-        .find(|a| {
-            a["name"]
-                .as_str()
-                .is_some_and(|n| n == MODEL_ASSET_NAME)
-        })
-        .context(format!("Asset '{}' not found in latest release", MODEL_ASSET_NAME))?;
+        .find(|a| a["name"].as_str().is_some_and(|n| n == MODEL_ASSET_NAME))
+        .context(format!(
+            "Asset '{}' not found in latest release",
+            MODEL_ASSET_NAME
+        ))?;
 
     let download_url = asset["browser_download_url"]
         .as_str()
@@ -333,7 +361,8 @@ fn download_model() -> anyhow::Result<()> {
             .timeout_global(Some(std::time::Duration::from_secs(300)))
             .build(),
     );
-    let mut response = dl_agent.get(download_url)
+    let mut response = dl_agent
+        .get(download_url)
         .header("User-Agent", "plentysound")
         .call()
         .context("Failed to download model asset")?;
@@ -351,7 +380,11 @@ fn download_model() -> anyhow::Result<()> {
 
     // Extract: determine extraction method by file extension
     let asset_name = MODEL_ASSET_NAME;
-    crate::log::log_info(&format!("Extracting {} into {}", asset_name, model_dir.display()));
+    crate::log::log_info(&format!(
+        "Extracting {} into {}",
+        asset_name,
+        model_dir.display()
+    ));
     let extract_result = if asset_name.ends_with(".tar.zst") || asset_name.ends_with(".tar.zstd") {
         std::process::Command::new("tar")
             .args(["--zstd", "-xf"])

@@ -1,4 +1,6 @@
+use anyhow::Context;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::ffi::os_str::Display;
 use std::io::{sink, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -142,88 +144,172 @@ pub enum PlentyAPIError {
     FailToSendMessage(String),
 }
 
-pub type PlentyAPIResult<T> = anyhow::Result<T, PlentyAPIError>;
+impl std::fmt::Display for PlentyAPIError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknowError => write!(f, "PlentyAPIError::UnknowError"),
+            Self::FailToReceiveMessage(s) => {
+                write!(f, "PlentyAPIError::FailToReceiveMessage: {}", s)
+            }
+            Self::FailToSendMessage(s) => write!(f, "PlentyAPIError::FailToSendMessage: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for PlentyAPIError {
+    fn description(&self) -> &str {
+        match self {
+            Self::UnknowError => "PlentyAPIError::UnknowError",
+            Self::FailToReceiveMessage(s) => "PlentyAPIError::FailToReceiveMessage:",
+            Self::FailToSendMessage(s) => "PlentyAPIError::FailToSendMessage",
+        }
+    }
+}
+
+pub type PlentyAPIResult<T> = anyhow::Result<T, anyhow::Error>;
 
 pub trait PlentyAPI {
     // type Result<T> = PlentyAPIResult<T>;
     // change to unstable support trait associated types
 
-    fn get_state(&mut self) -> PlentyAPIResult<DaemonState>;
+    fn get_state(&self) -> PlentyAPIResult<Option<DaemonState>>;
 
-    fn get_daemon_event(&mut self) -> PlentyAPIResult<DaemonEvent>;
+    fn send_state(&self, state: DaemonState) -> PlentyAPIResult<()>;
 
-    fn get_client_command(&mut self) -> PlentyAPIResult<ClientCommand>;
+    fn get_daemon_event(&self) -> PlentyAPIResult<Option<DaemonEvent>>;
 
-    fn select_sink(&mut self, sink_id: usize) -> PlentyAPIResult<()>;
+    fn send_daemon_event(&self, event: DaemonEvent) -> PlentyAPIResult<()>;
 
-    fn select_song(&mut self, song_id: usize) -> PlentyAPIResult<()>;
+    fn get_client_command(&self) -> PlentyAPIResult<Option<ClientCommand>>;
 
-    fn play(&mut self) -> PlentyAPIResult<()>;
+    fn select_sink(&self, sink_id: usize) -> PlentyAPIResult<()>;
 
-    fn set_volume(&mut self, value: f32) -> PlentyAPIResult<()>;
+    fn select_song(&self, song_id: usize) -> PlentyAPIResult<()>;
 
-    fn set_comfort_noise(&mut self, value: f32) -> PlentyAPIResult<()>;
+    fn play(&self) -> PlentyAPIResult<()>;
 
-    fn set_eq_mid_boost(&mut self, value: f32) -> PlentyAPIResult<()>;
+    fn set_volume(&self, value: f32) -> PlentyAPIResult<()>;
 
-    fn add_song(&mut self, song_path: String) -> PlentyAPIResult<()>;
+    fn set_comfort_noise(&self, value: f32) -> PlentyAPIResult<()>;
 
-    fn remove_song(&mut self, song_id: usize) -> PlentyAPIResult<()>;
+    fn set_eq_mid_boost(&self, value: f32) -> PlentyAPIResult<()>;
 
-    fn refresh_sinks(&mut self) -> PlentyAPIResult<()>;
+    fn add_song(&self, song_path: String) -> PlentyAPIResult<()>;
 
-    fn quit(&mut self) -> PlentyAPIResult<()>;
+    fn remove_song(&self, song_id: usize) -> PlentyAPIResult<()>;
 
-    // #[cfg(feature = "transcriber")]
-    // StartModelDownload,
-    // #[cfg(feature = "transcriber")]
-    // AddWordMapping {
-    //     word: String,
-    //     song_index: usize,
-    //     source_description: String,
-    //     output_description: String,
-    // },
-    // #[cfg(feature = "transcriber")]
-    // RemoveWordMapping(usize),
-    // #[cfg(feature = "transcriber")]
-    // StartWordDetector(u32),
-    // #[cfg(feature = "transcriber")]
-    // StopWordDetector,
-    // #[cfg(feature = "transcriber")]
-    // ModelDownloadComplete,
-    // #[cfg(feature = "transcriber")]
-    // ModelDownloadFailed(String),
+    fn refresh_sinks(&self) -> PlentyAPIResult<()>;
+
+    fn quit(&self) -> PlentyAPIResult<()>;
+
+    #[cfg(feature = "transcriber")]
+    fn start_model_download(&self) -> PlentyAPIResult<()>;
+
+    #[cfg(feature = "transcriber")]
+    fn add_word_mapping(
+        &self,
+        word: String,
+        song_index: usize,
+        source_description: String,
+        output_description: String,
+    ) -> PlentyAPIResult<()>;
+
+    #[cfg(feature = "transcriber")]
+    fn remove_word_mapping(&self, mapping_id: usize) -> PlentyAPIResult<()>;
+
+    #[cfg(feature = "transcriber")]
+    fn start_word_detector(&self, node_id: u32) -> PlentyAPIResult<()>;
+
+    #[cfg(feature = "transcriber")]
+    fn stop_word_detector(&self) -> PlentyAPIResult<()>;
 }
 
 pub struct PlentyGlobalAPI<S: Write + Read> {
     stream: Mutex<S>,
+    blocking_mode: bool,
 }
 
 impl<S: Write + Read> PlentyGlobalAPI<S> {
-    pub fn new(stream: S) -> Self {
+    /// Create API in blocking mode - for daemon reader threads
+    pub fn new_blocking(stream: S) -> Self {
         Self {
             stream: Mutex::new(stream),
+            blocking_mode: true,
         }
     }
 
-    fn send_message<T: Serialize>(&mut self, msg: T) -> std::io::Result<()> {
+    /// Create API in non-blocking mode - for client polling
+    pub fn new_nonblocking(stream: S) -> Self {
+        Self {
+            stream: Mutex::new(stream),
+            blocking_mode: false,
+        }
+    }
+
+    /// Default constructor (non-blocking for backward compatibility)
+    pub fn new(stream: S) -> Self {
+        Self::new_nonblocking(stream)
+    }
+
+    fn send_message<T: Serialize>(&self, msg: T) -> std::io::Result<()> {
         let json = serde_json::to_vec(&msg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let len = (json.len() as u32).to_le_bytes();
 
-        let mut stream = self.stream.lock().expect("cant lock stream to write");
+        let mut stream = self.stream.lock().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
+        })?;
 
         stream.write_all(&len)?;
         stream.write_all(&json)?;
         stream.flush()
     }
 
-    fn recv_message<T: DeserializeOwned>(&self) -> std::io::Result<T> {
+    fn recv_message<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
+        if self.blocking_mode {
+            self.recv_message_blocking().map(Some)
+        } else {
+            self.recv_message_nonblocking()
+        }
+    }
+
+    fn recv_message_blocking<T: DeserializeOwned>(&self) -> std::io::Result<T> {
         let mut len_buf = [0u8; 4];
+        let mut stream = self.stream.lock().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
+        })?;
 
-        let mut stream = self.stream.lock().expect("cant lock stream to write");
-
+        // Block until data arrives or connection closes
         stream.read_exact(&mut len_buf)?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+
+        if len > MAX_PROTOCOL_MESSAGE_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "message too large",
+            ));
+        }
+
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+
+        serde_json::from_slice(&buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn recv_message_nonblocking<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
+        let mut len_buf = [0u8; 4];
+        let mut stream = self.stream.lock().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
+        })?;
+
+        // Try to read length, return None if would block
+        match stream.read_exact(&mut len_buf) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(e),
+        }
+
         let len = u32::from_le_bytes(len_buf) as usize;
         if len > MAX_PROTOCOL_MESSAGE_SIZE {
             return Err(std::io::Error::new(
@@ -231,157 +317,83 @@ impl<S: Write + Read> PlentyGlobalAPI<S> {
                 "message too large",
             ));
         }
+
         let mut buf = vec![0u8; len];
 
-        stream.read_exact(&mut buf)?;
+        // Try to read payload, return None if would block
+        match stream.read_exact(&mut buf) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(e),
+        }
 
         serde_json::from_slice(&buf)
+            .map(Some)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
-}
-
-macro_rules! plenty_api_recv_function {
-    ($fn_name:ident, $state_type:ty) => {
-        fn $fn_name(&mut self) -> PlentyAPIResult<$state_type> {
-            self.recv_message::<$state_type>().map_err(|e| {
-                PlentyAPIError::FailToReceiveMessage(format!(
-                    "unable to receive {} for [{}]: {:?}",
-                    stringify!($state_type),
-                    stringify!($fn_name),
-                    e
-                ))
-            })
-        }
-    };
-}
-
-macro_rules! plenty_api_send_function {
-    ($fn_name:ident, $state_type:ty) => {
-        fn $fn_name(&self) -> PlentyAPIResult<$state_type> {
-            self.send_message(ClientCommand::SelectSink(sink_id))
-                .map_err(|e| {
-                    PlentyAPIError::FailToSendMessage(format!(
-                        "unable to send {} for [{}]: {:?}",
-                        stringify!($state_type),
-                        stringify!($fn_name),
-                        e
-                    ))
-                })
-        }
-    };
-
-    ($fn_name:ident, $($param_ident:ident : $param_type: ty), +, $state_type:ty) => {
-        fn $fn_name(&mut self) -> PlentyAPIResult<$state_type> {
-            self.recv_message::<$state_type>().map_err(|e| {
-                PlentyAPIError::FailToSendMessage(format!(
-                    "unable to send {} for [{}]: {:?}",
-                    stringify!($state_type),
-                    stringify!($fn_name),
-                    e
-                ))
-            })
-        }
-    };
 }
 
 macro_rules! impl_api_methods {
     () => {};
 
-    // SENDER: No params, no response
+    // SENDER: No params
     ($fn_name:ident :: $command_variant:ident; $($rest:tt)*) => {
-        fn $fn_name(&mut self) -> PlentyAPIResult<()> {
+        fn $fn_name(&self) -> PlentyAPIResult<()> {
             self.send_message(ClientCommand::$command_variant)
-                .map_err(|e| PlentyAPIError::FailToSendMessage(
+                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
                     format!("{}: {:?}", stringify!($fn_name), e)
-                ))
+                )))
+        }
+        impl_api_methods!($($rest)*);
+    };
+
+    // SENDER: single type param: send_state(value: DaemonState);
+    ($fn_name:ident($param:ident: $param_type:ty); $($rest:tt)*) => {
+        fn $fn_name(&self, $param: $param_type) -> PlentyAPIResult<()> {
+            self.send_message($param)
+                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
+                    format!("{}: {:?}", stringify!($fn_name), e)
+                )))
         }
         impl_api_methods!($($rest)*);
     };
 
     // SENDER: Tuple params: set_volume(value: f32) -> SetVolume;
     ($fn_name:ident($($param:ident: $param_type:ty),+) :: $command_variant:ident; $($rest:tt)*) => {
-        fn $fn_name(&mut self, $($param: $param_type),+) -> PlentyAPIResult<()> {
+        fn $fn_name(&self, $($param: $param_type),+) -> PlentyAPIResult<()> {
             self.send_message(ClientCommand::$command_variant($($param),+))
-                .map_err(|e| PlentyAPIError::FailToSendMessage(
+                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
                     format!("{}: {:?}", stringify!($fn_name), e)
-                ))
+                )))
         }
         impl_api_methods!($($rest)*);
     };
 
     // SENDER: Struct params: add_word_mapping { word: String, song_index: usize } -> AddWordMapping;
     ($fn_name:ident { $($field:ident: $field_type:ty),+ } -> $command_variant:ident; $($rest:tt)*) => {
-        fn $fn_name(&mut self, $($field: $field_type),+) -> PlentyAPIResult<()> {
+        fn $fn_name(&self, $($field: $field_type),+) -> PlentyAPIResult<()> {
             self.send_message(ClientCommand::$command_variant { $($field),+ })
-                .map_err(|e| PlentyAPIError::FailToSendMessage(
+                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
                     format!("{}: {:?}", stringify!($fn_name), e)
-                ))
+                )))
         }
         impl_api_methods!($($rest)*);
     };
 
     // RECEIVER
     ($fn_name:ident -> $response_type:ty; $($rest:tt)*) => {
-        fn $fn_name(&mut self) -> PlentyAPIResult<$response_type> {
+        fn $fn_name(&self) -> PlentyAPIResult<Option<$response_type>> {
             self.recv_message::<$response_type>()
-                .map_err(|e| PlentyAPIError::FailToReceiveMessage(
+                .map_err(|e|
+                    anyhow::Error::new(PlentyAPIError::FailToReceiveMessage(
                     format!("{}: {:?}", stringify!($fn_name), e)
-                ))
+                )))
         }
         impl_api_methods!($($rest)*);
     };
-
-    // // Tuple params, with response
-    // ($fn_name:ident($($param:ident: $param_type:ty),+) -> $command_variant:ident -> $response_type:ty; $($rest:tt)*) => {
-    //     fn $fn_name(&mut self, $($param: $param_type),+) -> PlentyAPIResult<$response_type> {
-    //         self.send_message(ClientCommand::$command_variant($($param),+))
-    //             .map_err(|e| PlentyAPIError::FailToSendMessage(
-    //                 format!("{}: {:?}", stringify!($fn_name), e)
-    //             ))?;
-    //         self.recv_message::<$response_type>()
-    //             .map_err(|e| PlentyAPIError::FailToReceiveMessage(
-    //                 format!("{}: {:?}", stringify!($fn_name), e)
-    //             ))
-    //     }
-    //     impl_api_methods!($($rest)*);
-    // };
-
-    // // Struct params, with response
-    // ($fn_name:ident { $($field:ident: $field_type:ty),+ } -> $command_variant:ident -> $response_type:ty; $($rest:tt)*) => {
-    //     fn $fn_name(&mut self, $($field: $field_type),+) -> PlentyAPIResult<$response_type> {
-    //         self.send_message(ClientCommand::$command_variant { $($field),+ })
-    //             .map_err(|e| PlentyAPIError::FailToSendMessage(
-    //                 format!("{}: {:?}", stringify!($fn_name), e)
-    //             ))?;
-    //         self.recv_message::<$response_type>()
-    //             .map_err(|e| PlentyAPIError::FailToReceiveMessage(
-    //                 format!("{}: {:?}", stringify!($fn_name), e)
-    //             ))
-    //     }
-    //     impl_api_methods!($($rest)*);
-    // };
 }
 
 impl<S: Write + Read> PlentyAPI for PlentyGlobalAPI<S> {
-    // fn get_state(&self) -> PlentyAPIResult<DaemonState> {
-    //     self.recv_message::<DaemonState>().map_err(|e| {
-    //         PlentyAPIError::FailToReceiveMessage(format!(
-    //             "unable to receive DaemonState for get_state: {:?}",
-    //             e
-    //         ))
-    //     })
-    // }
-
-    // plenty_api_recv_function!(get_state, DaemonState);
-
-    // plenty_api_recv_function!(get_client_command, ClientCommand);
-
-    // plenty_api_recv_function!(get_daemon_event, DaemonEvent);
-
-    // // plenty_api_send_function!(select_sink, sink_id: usize, SinkInfo);
-    // // plenty_api_recv_function!(select_song, SongInfo);
-    // plenty_api_recv_function!(select_song, ClientCommand::Play);
-
     impl_api_methods! {
         // receivers, always no params
         get_state -> DaemonState;
@@ -390,8 +402,12 @@ impl<S: Write + Read> PlentyAPI for PlentyGlobalAPI<S> {
 
         // sender, no params
         play :: Play;
+        refresh_sinks :: RefreshSinks;
+        quit :: Quit;
 
         // senders, tuple-style params
+        send_state(state: DaemonState);
+        send_daemon_event(event: DaemonEvent);
         select_sink(sink_id: usize) :: SelectSink;
         select_song(song_id: usize) :: SelectSong;
         set_volume(value: f32) :: SetVolume;
@@ -399,65 +415,26 @@ impl<S: Write + Read> PlentyAPI for PlentyGlobalAPI<S> {
         set_eq_mid_boost(value: f32) :: SetEqMidBoost;
         add_song(song_id: String) :: AddSong;
         remove_song(song_id: usize) :: RemoveSong;
-        refresh_sinks :: RefreshSinks;
-        quit :: Quit;
-        
-
-
-        // // Struct-style (multi param)
-        // add_word_mapping {
-        //     word: String,
-        //     song_index: usize,
-        //     source_description: String,
-        //     output_description: String
-        // } -> AddWordMapping;
     }
 
-    // fn select_sink(&mut self, sink_id: usize) -> PlentyAPIResult<()> {
-    //     self.send_message(ClientCommand::SelectSink(sink_id))
-    //         .map_err(|e| PlentyAPIError::FailToSendMessage(format!("")))
-    // }
+    #[cfg(feature = "transcriber")]
+    impl_api_methods! {
+        // Transcriber commands - no params
+        start_model_download :: StartModelDownload;
+        stop_word_detector :: StopWordDetector;
 
-    // fn select_song(&mut self, song_id: usize) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
+        // Transcriber commands - tuple params
+        start_word_detector(node_id: u32) :: StartWordDetector;
+        remove_word_mapping(mapping_id: usize) :: RemoveWordMapping;
 
-    // fn play(&mut self) -> PlentyAPIResult<()> {
-    //     self.send_message(ClientCommand::Play).map_err(|e| {
-    //         PlentyAPIError::FailToSendMessage(format!(
-    //             "unable to send message of ClientCommand::Play on [play]: {}",
-    //             e
-    //         ))
-    //     })
-    // }
-
-    // fn set_volume(&mut self, value: f32) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
-
-    // fn set_comfort_noise(&mut self, value: f32) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
-
-    // fn set_eq_mid_boost(&mut self, value: f32) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
-
-    // fn add_song(&mut self, song_path: String) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
-
-    // fn remove_song(&mut self, song_id: usize) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
-
-    // fn refresh_sinks(&mut self) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
-
-    // fn quit(&mut self) -> PlentyAPIResult<()> {
-    //     todo!()
-    // }
+        // Transcriber commands - struct params
+        add_word_mapping {
+            word: String,
+            song_index: usize,
+            source_description: String,
+            output_description: String
+        } -> AddWordMapping;
+    }
 }
 
 // fn connect_to_daemon() -> Result<UnixStream> {

@@ -2,7 +2,7 @@ use std::io::{Cursor, Seek, SeekFrom};
 use std::io::{Read, Write};
 use std::rc::Rc;
 
-use plentysound::protocol::{self, PlentyAPI};
+use plentysound::protocol::{self, PlentyAPI, PlentyAPIError, PlentyAPIResult};
 
 #[test]
 fn serialize_command_message_raw() {
