@@ -195,7 +195,6 @@ impl ClientApp {
             KeyCode::Enter => self.activate(),
             KeyCode::Char('d') | KeyCode::Delete => self.delete_selected(),
             KeyCode::Char('r') => {
-                // self.send_command(ClientCommand::RefreshSinks);
                 self.protocol_api.refresh_sinks().unwrap();
             }
             _ => {}
@@ -220,7 +219,6 @@ impl ClientApp {
             KeyCode::Enter => {
                 let selected_path = self.file_browser.as_mut().and_then(|fb| fb.select());
                 if let Some(path) = selected_path {
-                    // self.send_command(ClientCommand::AddSong(path.display().to_string()));
                     self.protocol_api
                         .add_song(path.display().to_string())
                         .unwrap();
@@ -402,7 +400,6 @@ impl ClientApp {
             let inner_y = row.saturating_sub(self.layout.sinks_area.y + 1);
             let idx = inner_y as usize;
             if idx < self.state.sinks.len() {
-                // self.send_command(ClientCommand::SelectSink(idx));
                 self.protocol_api.select_sink(idx).unwrap();
             }
         } else if self.layout.volume_area.contains((col, row).into()) {
@@ -412,7 +409,6 @@ impl ClientApp {
             if inner_width > 0 {
                 let vol = (inner_x as f32 / inner_width as f32 * 5.0).clamp(0.0, 5.0);
                 self.state.volume = vol;
-                // self.send_command(ClientCommand::SetVolume(vol));
                 self.protocol_api.set_volume(vol).unwrap();
             }
         } else if self.layout.audio_fx_area.contains((col, row).into()) {
@@ -428,13 +424,11 @@ impl ClientApp {
                         0 => {
                             let v = (ratio * 0.05).clamp(0.0, 0.05);
                             self.state.comfort_noise = v;
-                            // self.send_command(ClientCommand::SetComfortNoise(v));
                             self.protocol_api.set_comfort_noise(v).unwrap();
                         }
                         1 => {
                             let v = (ratio * 3.0).clamp(0.0, 3.0);
                             self.state.eq_mid_boost = v;
-                            // self.send_command(ClientCommand::SetEqMidBoost(v));
                             self.protocol_api.set_eq_mid_boost(v).unwrap();
                         }
                         _ => {}
@@ -470,9 +464,6 @@ impl ClientApp {
             let inner_y = row.saturating_sub(self.layout.songs_area.y + 1);
             let idx = inner_y as usize;
             if !self.state.songs.is_empty() && idx < self.state.songs.len() {
-                // self.send_command(ClientCommand::SelectSong(idx));
-                // self.send_command(ClientCommand::Play);
-
                 self.protocol_api.select_song(idx).unwrap();
                 self.protocol_api.play().unwrap();
             }
@@ -546,20 +537,17 @@ impl ClientApp {
         match self.focus {
             Panel::Volume => {
                 self.state.volume = (self.state.volume - 0.05).clamp(0.0, 5.0);
-                // self.send_command(ClientCommand::SetVolume(self.state.volume));
                 self.protocol_api.set_volume(self.state.volume).unwrap();
             }
             Panel::AudioFx => match self.selected_fx {
                 0 => {
                     self.state.comfort_noise = (self.state.comfort_noise - 0.005).clamp(0.0, 0.05);
-                    // self.send_command(ClientCommand::SetComfortNoise(self.state.comfort_noise));
                     self.protocol_api
                         .set_comfort_noise(self.state.comfort_noise)
                         .unwrap();
                 }
                 1 => {
                     self.state.eq_mid_boost = (self.state.eq_mid_boost - 0.1).clamp(0.0, 3.0);
-                    // self.send_command(ClientCommand::SetEqMidBoost(self.state.eq_mid_boost));
                     self.protocol_api
                         .set_eq_mid_boost(self.state.eq_mid_boost)
                         .unwrap();
@@ -574,20 +562,17 @@ impl ClientApp {
         match self.focus {
             Panel::Volume => {
                 self.state.volume = (self.state.volume + 0.05).clamp(0.0, 5.0);
-                // self.send_command(ClientCommand::SetVolume(self.state.volume));
                 self.protocol_api.set_volume(self.state.volume).unwrap();
             }
             Panel::AudioFx => match self.selected_fx {
                 0 => {
                     self.state.comfort_noise = (self.state.comfort_noise + 0.005).clamp(0.0, 0.05);
-                    // self.send_command(ClientCommand::SetComfortNoise(self.state.comfort_noise));
                     self.protocol_api
                         .set_comfort_noise(self.state.comfort_noise)
                         .unwrap();
                 }
                 1 => {
                     self.state.eq_mid_boost = (self.state.eq_mid_boost + 0.1).clamp(0.0, 3.0);
-                    // self.send_command(ClientCommand::SetEqMidBoost(self.state.eq_mid_boost));
                     self.protocol_api
                         .set_eq_mid_boost(self.state.eq_mid_boost)
                         .unwrap();
@@ -603,7 +588,6 @@ impl ClientApp {
             Panel::Sinks => {
                 if self.state.selected_sink > 0 {
                     self.state.selected_sink -= 1;
-                    // self.send_command(ClientCommand::SelectSink(self.state.selected_sink));
                     self.protocol_api
                         .select_sink(self.state.selected_sink)
                         .unwrap();
@@ -612,7 +596,6 @@ impl ClientApp {
             Panel::Songs => {
                 if self.state.selected_song > 0 {
                     self.state.selected_song -= 1;
-                    // self.send_command(ClientCommand::SelectSong(self.state.selected_song));
                     self.protocol_api
                         .select_song(self.state.selected_song)
                         .unwrap();
@@ -644,7 +627,6 @@ impl ClientApp {
                     && self.state.selected_sink < self.state.sinks.len() - 1
                 {
                     self.state.selected_sink += 1;
-                    // self.send_command(ClientCommand::SelectSink(self.state.selected_sink));
                     self.protocol_api
                         .select_sink(self.state.selected_sink)
                         .unwrap();
@@ -655,7 +637,6 @@ impl ClientApp {
                     && self.state.selected_song < self.state.songs.len() - 1
                 {
                     self.state.selected_song += 1;
-                    // self.send_command(ClientCommand::SelectSong(self.state.selected_song));
                     self.protocol_api
                         .select_song(self.state.selected_song)
                         .unwrap();
@@ -687,7 +668,6 @@ impl ClientApp {
                 self.file_browser = Some(FileBrowser::new());
             }
             Panel::Songs => {
-                // self.send_command(ClientCommand::Play);
                 self.protocol_api.play().unwrap();
             }
             #[cfg(feature = "transcriber")]
@@ -723,7 +703,6 @@ impl ClientApp {
         match self.focus {
             Panel::Songs => {
                 if !self.state.songs.is_empty() {
-                    // self.send_command(ClientCommand::RemoveSong(self.state.selected_song));
                     self.protocol_api
                         .remove_song(self.state.selected_song)
                         .unwrap();

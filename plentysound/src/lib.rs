@@ -10,3 +10,4 @@ pub mod protocol;
 pub mod textinput;
 pub mod tray;
 pub mod ui;
+pub mod widgets;

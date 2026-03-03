@@ -9,6 +9,7 @@ pub struct Entry {
     pub is_dir: bool,
 }
 
+#[derive(Debug)]
 pub struct FileBrowser {
     pub current_dir: PathBuf,
     pub entries: Vec<Entry>,
