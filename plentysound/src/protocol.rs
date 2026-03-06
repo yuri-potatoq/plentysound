@@ -1,23 +1,8 @@
+use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-
-/// Trait for streams that support blocking mode control and I/O operations
-/// Implemented by UnixStream and mock streams for testing
-pub trait Blockable: Read + Write {
-    /// Set the blocking mode of the stream
-    /// blocking=true: read operations block until data is available
-    /// blocking=false: read operations return WouldBlock if no data
-    fn set_blocking_mode(&mut self, blocking: bool) -> std::io::Result<()>;
-}
-
-#[cfg(unix)]
-impl Blockable for std::os::unix::net::UnixStream {
-    fn set_blocking_mode(&mut self, blocking: bool) -> std::io::Result<()> {
-        self.set_nonblocking(!blocking)
-    }
-}
+use std::sync::Arc;
+use tokio::sync::Mutex as TokioMutex;
 
 // TODO: improve protocol message structure. Only better JSON structure to call commands
 #[derive(Serialize, Deserialize, Debug)]
@@ -182,371 +167,264 @@ impl std::error::Error for PlentyAPIError {
 
 pub type PlentyAPIResult<T> = anyhow::Result<T, anyhow::Error>;
 
-/// Manages stream I/O and blocking mode control
-/// Provides a testable abstraction over Unix sockets or any Blockable stream
-pub struct StreamManager<S: Blockable> {
-    stream: Mutex<S>,
+/// Manages async stream I/O
+/// Provides thread-safe async access to the socket
+pub struct AsyncStreamManager<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    read_half: TokioMutex<tokio::io::ReadHalf<S>>,
+    write_half: TokioMutex<tokio::io::WriteHalf<S>>,
 }
 
-impl<S: Blockable> StreamManager<S> {
+impl<S> AsyncStreamManager<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     pub fn new(stream: S) -> Self {
+        let (read_half, write_half) = tokio::io::split(stream);
         Self {
-            stream: Mutex::new(stream),
+            read_half: TokioMutex::new(read_half),
+            write_half: TokioMutex::new(write_half),
         }
     }
 
-    /// Set blocking mode on the underlying stream
-    pub fn set_blocking(&self, blocking: bool) -> std::io::Result<()> {
-        let mut stream = self.stream.lock().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
-        })?;
-        stream.set_blocking_mode(blocking)
+    /// Async read exact - waits for data or connection close
+    async fn read_exact(&self, buf: &mut [u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt as _;
+        let mut read_half = self.read_half.lock().await;
+        read_half.read_exact(buf).await?;
+        Ok(())
     }
 
-    /// Thread-safe read exact - delegates to underlying stream
-    pub fn read_exact(&self, buf: &mut [u8]) -> std::io::Result<()> {
-        let mut stream = self.stream.lock().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
-        })?;
-        stream.read_exact(buf)
+    /// Async write all - non-blocking write with await
+    async fn write_all(&self, buf: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut write_half = self.write_half.lock().await;
+        write_half.write_all(buf).await
     }
 
-    /// Thread-safe write all - delegates to underlying stream
-    pub fn write_all(&self, buf: &[u8]) -> std::io::Result<()> {
-        let mut stream = self.stream.lock().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
-        })?;
-        stream.write_all(buf)
+    /// Async flush - ensures data is sent
+    async fn flush(&self) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut write_half = self.write_half.lock().await;
+        write_half.flush().await
     }
 
-    /// Thread-safe flush - delegates to underlying stream
-    pub fn flush(&self) -> std::io::Result<()> {
-        let mut stream = self.stream.lock().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("Mutex poisoned: {}", e))
-        })?;
-        stream.flush()
+    /// Send a message asynchronously
+    pub async fn send_message<T: Serialize>(&self, msg: T) -> std::io::Result<()> {
+        let json = serde_json::to_vec(&msg)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let len = (json.len() as u32).to_le_bytes();
+
+        self.write_all(&len).await?;
+        self.write_all(&json).await?;
+        self.flush().await
+    }
+
+    /// Receive a message asynchronously
+    pub async fn recv_message<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
+        let mut len_buf = [0u8; 4];
+
+        // Await until data arrives or connection closes
+        self.read_exact(&mut len_buf).await?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+
+        if len > MAX_PROTOCOL_MESSAGE_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "message too large",
+            ));
+        }
+
+        let mut buf = vec![0u8; len];
+        self.read_exact(&mut buf).await?;
+
+        serde_json::from_slice(&buf)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 }
 
-pub trait PlentyAPI {
-    // type Result<T> = PlentyAPIResult<T>;
-    // change to unstable support trait associated types
-
-    fn get_state(&self) -> PlentyAPIResult<Option<DaemonState>>;
-
-    fn send_state(&self, state: DaemonState) -> PlentyAPIResult<()>;
-
-    fn get_daemon_event(&self) -> PlentyAPIResult<Option<DaemonEvent>>;
-
-    fn send_daemon_event(&self, event: DaemonEvent) -> PlentyAPIResult<()>;
-
-    fn get_client_command(&self) -> PlentyAPIResult<Option<ClientCommand>>;
-
-    fn select_sink(&self, sink_id: usize) -> PlentyAPIResult<()>;
-
-    fn select_song(&self, song_id: usize) -> PlentyAPIResult<()>;
-
-    fn play(&self) -> PlentyAPIResult<()>;
-
-    fn set_volume(&self, value: f32) -> PlentyAPIResult<()>;
-
-    fn set_comfort_noise(&self, value: f32) -> PlentyAPIResult<()>;
-
-    fn set_eq_mid_boost(&self, value: f32) -> PlentyAPIResult<()>;
-
-    fn add_song(&self, song_path: String) -> PlentyAPIResult<()>;
-
-    fn remove_song(&self, song_id: usize) -> PlentyAPIResult<()>;
-
-    fn refresh_sinks(&self) -> PlentyAPIResult<()>;
-
-    fn quit(&self) -> PlentyAPIResult<()>;
+/// Trait defining the protocol API contract
+#[async_trait]
+pub trait PlentyAPI: Send + Sync {
+    async fn get_state(&self) -> PlentyAPIResult<Option<DaemonState>>;
+    async fn send_state(&self, state: DaemonState) -> PlentyAPIResult<()>;
+    async fn get_daemon_event(&self) -> PlentyAPIResult<Option<DaemonEvent>>;
+    async fn send_daemon_event(&self, event: DaemonEvent) -> PlentyAPIResult<()>;
+    async fn get_client_command(&self) -> PlentyAPIResult<Option<ClientCommand>>;
+    async fn select_sink(&self, sink_id: usize) -> PlentyAPIResult<()>;
+    async fn select_song(&self, song_id: usize) -> PlentyAPIResult<()>;
+    async fn play(&self) -> PlentyAPIResult<()>;
+    async fn set_volume(&self, value: f32) -> PlentyAPIResult<()>;
+    async fn set_comfort_noise(&self, value: f32) -> PlentyAPIResult<()>;
+    async fn set_eq_mid_boost(&self, value: f32) -> PlentyAPIResult<()>;
+    async fn add_song(&self, song_path: String) -> PlentyAPIResult<()>;
+    async fn remove_song(&self, song_id: usize) -> PlentyAPIResult<()>;
+    async fn refresh_sinks(&self) -> PlentyAPIResult<()>;
+    async fn quit(&self) -> PlentyAPIResult<()>;
 
     #[cfg(feature = "transcriber")]
-    fn start_model_download(&self) -> PlentyAPIResult<()>;
-
+    async fn start_model_download(&self) -> PlentyAPIResult<()>;
     #[cfg(feature = "transcriber")]
-    fn add_word_mapping(
+    async fn add_word_mapping(
         &self,
         word: String,
         song_index: usize,
         source_description: String,
         output_description: String,
     ) -> PlentyAPIResult<()>;
-
     #[cfg(feature = "transcriber")]
-    fn remove_word_mapping(&self, mapping_id: usize) -> PlentyAPIResult<()>;
-
+    async fn remove_word_mapping(&self, mapping_id: usize) -> PlentyAPIResult<()>;
     #[cfg(feature = "transcriber")]
-    fn start_word_detector(&self, node_id: u32) -> PlentyAPIResult<()>;
-
+    async fn start_word_detector(&self, node_id: u32) -> PlentyAPIResult<()>;
     #[cfg(feature = "transcriber")]
-    fn stop_word_detector(&self) -> PlentyAPIResult<()>;
+    async fn stop_word_detector(&self) -> PlentyAPIResult<()>;
 }
 
-pub struct PlentyGlobalAPI<S: Blockable> {
-    stream_manager: Arc<StreamManager<S>>,
+/// Unified async API implementation for PlentySound protocol
+pub struct PlentyAPIImpl<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    stream_manager: Arc<AsyncStreamManager<S>>,
 }
 
-impl<S: Blockable> PlentyGlobalAPI<S> {
+impl<S> PlentyAPIImpl<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     pub fn new(stream: S) -> Self {
-        Self {
-            stream_manager: Arc::new(StreamManager::new(stream)),
-        }
+        Self::from_manager(Arc::new(AsyncStreamManager::new(stream)))
     }
 
-    /// Get blocking API - automatically sets stream to blocking mode
-    /// Returns a new wrapper each time, allowing fluent API: api.blocking().send()
-    pub fn blocking(&self) -> BlockingAPI<S> {
-        // Set blocking mode on the underlying stream
-        self.stream_manager.set_blocking(true).ok();
-        BlockingAPI {
-            stream_manager: self.stream_manager.clone(),
-        }
+    pub fn from_manager(stream_manager: Arc<AsyncStreamManager<S>>) -> Self {
+        Self { stream_manager }
     }
 
-    /// Get non-blocking API - automatically sets stream to non-blocking mode
-    /// Returns a new wrapper each time, allowing fluent API: api.nonblocking().recv()
-    pub fn nonblocking(&self) -> NonBlockingAPI<S> {
-        // Set non-blocking mode on the underlying stream
-        self.stream_manager.set_blocking(false).ok();
-        NonBlockingAPI {
-            stream_manager: self.stream_manager.clone(),
-        }
-    }
-}
-
-/// Blocking API wrapper - recv methods block until data available
-pub struct BlockingAPI<S: Blockable> {
-    stream_manager: Arc<StreamManager<S>>,
-}
-
-impl<S: Blockable> BlockingAPI<S> {
-    fn send_message<T: Serialize>(&self, msg: T) -> std::io::Result<()> {
-        let json = serde_json::to_vec(&msg)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let len = (json.len() as u32).to_le_bytes();
-
-        self.stream_manager.write_all(&len)?;
-        self.stream_manager.write_all(&json)?;
-        self.stream_manager.flush()
+    async fn send_message<T: serde::Serialize>(&self, msg: T) -> PlentyAPIResult<()> {
+        self.stream_manager.send_message(msg).await.map_err(|e| {
+            anyhow::Error::new(PlentyAPIError::FailToSendMessage(format!(
+                "send_message: {:?}",
+                e
+            )))
+        })
     }
 
-    fn recv_message<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
-        let mut len_buf = [0u8; 4];
-
-        // Block until data arrives or connection closes
-        self.stream_manager.read_exact(&mut len_buf)?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-
-        if len > MAX_PROTOCOL_MESSAGE_SIZE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "message too large",
-            ));
-        }
-
-        let mut buf = vec![0u8; len];
-        self.stream_manager.read_exact(&mut buf)?;
-
-        serde_json::from_slice(&buf)
-            .map(Some)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    async fn recv_message<T: serde::de::DeserializeOwned>(&self) -> PlentyAPIResult<Option<T>> {
+        self.stream_manager.recv_message::<T>().await.map_err(|e| {
+            anyhow::Error::new(PlentyAPIError::FailToReceiveMessage(format!(
+                "recv_message: {:?}",
+                e
+            )))
+        })
     }
 }
 
-/// Non-blocking API wrapper - recv methods return None if no data
-pub struct NonBlockingAPI<S: Blockable> {
-    stream_manager: Arc<StreamManager<S>>,
-}
 
-impl<S: Blockable> NonBlockingAPI<S> {
-    fn send_message<T: Serialize>(&self, msg: T) -> std::io::Result<()> {
-        let json = serde_json::to_vec(&msg)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        let len = (json.len() as u32).to_le_bytes();
-
-        self.stream_manager.write_all(&len)?;
-        self.stream_manager.write_all(&json)?;
-        self.stream_manager.flush()
+#[async_trait]
+impl<S> PlentyAPI for PlentyAPIImpl<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
+{
+    async fn get_state(&self) -> PlentyAPIResult<Option<DaemonState>> {
+        self.recv_message::<DaemonState>().await
     }
 
-    fn recv_message<T: DeserializeOwned>(&self) -> std::io::Result<Option<T>> {
-        let mut len_buf = [0u8; 4];
-
-        match self.stream_manager.read_exact(&mut len_buf) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-            Err(e) => return Err(e),
-        }
-
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len > MAX_PROTOCOL_MESSAGE_SIZE {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "message too large",
-            ));
-        }
-
-        let mut buf = vec![0u8; len];
-
-        match self.stream_manager.read_exact(&mut buf) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
-            Err(e) => return Err(e),
-        }
-
-        serde_json::from_slice(&buf)
-            .map(Some)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    async fn send_state(&self, state: DaemonState) -> PlentyAPIResult<()> {
+        self.send_message(state).await
     }
-}
 
-macro_rules! impl_api_methods {
-    () => {};
+    async fn get_daemon_event(&self) -> PlentyAPIResult<Option<DaemonEvent>> {
+        self.recv_message::<DaemonEvent>().await
+    }
 
-    // SENDER: No params
-    ($fn_name:ident :: $command_variant:ident; $($rest:tt)*) => {
-        fn $fn_name(&self) -> PlentyAPIResult<()> {
-            self.send_message(ClientCommand::$command_variant)
-                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
-                    format!("{}: {:?}", stringify!($fn_name), e)
-                )))
-        }
-        impl_api_methods!($($rest)*);
-    };
+    async fn send_daemon_event(&self, event: DaemonEvent) -> PlentyAPIResult<()> {
+        self.send_message(event).await
+    }
 
-    // SENDER: single type param: send_state(value: DaemonState);
-    ($fn_name:ident($param:ident: $param_type:ty); $($rest:tt)*) => {
-        fn $fn_name(&self, $param: $param_type) -> PlentyAPIResult<()> {
-            self.send_message($param)
-                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
-                    format!("{}: {:?}", stringify!($fn_name), e)
-                )))
-        }
-        impl_api_methods!($($rest)*);
-    };
+    async fn get_client_command(&self) -> PlentyAPIResult<Option<ClientCommand>> {
+        self.recv_message::<ClientCommand>().await
+    }
 
-    // SENDER: Tuple params: set_volume(value: f32) -> SetVolume;
-    ($fn_name:ident($($param:ident: $param_type:ty),+) :: $command_variant:ident; $($rest:tt)*) => {
-        fn $fn_name(&self, $($param: $param_type),+) -> PlentyAPIResult<()> {
-            self.send_message(ClientCommand::$command_variant($($param),+))
-                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
-                    format!("{}: {:?}", stringify!($fn_name), e)
-                )))
-        }
-        impl_api_methods!($($rest)*);
-    };
+    async fn select_sink(&self, sink_id: usize) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::SelectSink(sink_id)).await
+    }
 
-    // SENDER: Struct params: add_word_mapping { word: String, song_index: usize } -> AddWordMapping;
-    ($fn_name:ident { $($field:ident: $field_type:ty),+ } -> $command_variant:ident; $($rest:tt)*) => {
-        fn $fn_name(&self, $($field: $field_type),+) -> PlentyAPIResult<()> {
-            self.send_message(ClientCommand::$command_variant { $($field),+ })
-                .map_err(|e| anyhow::Error::new(PlentyAPIError::FailToSendMessage(
-                    format!("{}: {:?}", stringify!($fn_name), e)
-                )))
-        }
-        impl_api_methods!($($rest)*);
-    };
+    async fn select_song(&self, song_id: usize) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::SelectSong(song_id)).await
+    }
 
-    // RECEIVER
-    ($fn_name:ident -> $response_type:ty; $($rest:tt)*) => {
-        fn $fn_name(&self) -> PlentyAPIResult<Option<$response_type>> {
-            self.recv_message::<$response_type>()
-                .map_err(|e|
-                    anyhow::Error::new(PlentyAPIError::FailToReceiveMessage(
-                    format!("{}: {:?}", stringify!($fn_name), e)
-                )))
-        }
-        impl_api_methods!($($rest)*);
-    };
-}
+    async fn play(&self) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::Play).await
+    }
 
-impl<S: Blockable> PlentyAPI for BlockingAPI<S> {
-    impl_api_methods! {
-        // receivers, always no params
-        get_state -> DaemonState;
-        get_daemon_event -> DaemonEvent;
-        get_client_command -> ClientCommand;
+    async fn set_volume(&self, value: f32) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::SetVolume(value)).await
+    }
 
-        // sender, no params
-        play :: Play;
-        refresh_sinks :: RefreshSinks;
-        quit :: Quit;
+    async fn set_comfort_noise(&self, value: f32) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::SetComfortNoise(value))
+            .await
+    }
 
-        // senders, tuple-style params
-        send_state(state: DaemonState);
-        send_daemon_event(event: DaemonEvent);
-        select_sink(sink_id: usize) :: SelectSink;
-        select_song(song_id: usize) :: SelectSong;
-        set_volume(value: f32) :: SetVolume;
-        set_comfort_noise(value: f32) :: SetComfortNoise;
-        set_eq_mid_boost(value: f32) :: SetEqMidBoost;
-        add_song(song_id: String) :: AddSong;
-        remove_song(song_id: usize) :: RemoveSong;
+    async fn set_eq_mid_boost(&self, value: f32) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::SetEqMidBoost(value)).await
+    }
+
+    async fn add_song(&self, song_path: String) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::AddSong(song_path)).await
+    }
+
+    async fn remove_song(&self, song_id: usize) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::RemoveSong(song_id)).await
+    }
+
+    async fn refresh_sinks(&self) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::RefreshSinks).await
+    }
+
+    async fn quit(&self) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::Quit).await
     }
 
     #[cfg(feature = "transcriber")]
-    impl_api_methods! {
-        // transcriber commands - no params
-        start_model_download :: StartModelDownload;
-        stop_word_detector :: StopWordDetector;
-
-        // transcriber commands - tuple params
-        start_word_detector(node_id: u32) :: StartWordDetector;
-        remove_word_mapping(mapping_id: usize) :: RemoveWordMapping;
-
-        // transcriber commands - struct params
-        add_word_mapping {
-            word: String,
-            song_index: usize,
-            source_description: String,
-            output_description: String
-        } -> AddWordMapping;
-    }
-}
-
-impl<S: Blockable> PlentyAPI for NonBlockingAPI<S> {
-    impl_api_methods! {
-        // receivers, always no params
-        get_state -> DaemonState;
-        get_daemon_event -> DaemonEvent;
-        get_client_command -> ClientCommand;
-
-        // sender, no params
-        play :: Play;
-        refresh_sinks :: RefreshSinks;
-        quit :: Quit;
-
-        // senders, tuple-style params
-        send_state(state: DaemonState);
-        send_daemon_event(event: DaemonEvent);
-        select_sink(sink_id: usize) :: SelectSink;
-        select_song(song_id: usize) :: SelectSong;
-        set_volume(value: f32) :: SetVolume;
-        set_comfort_noise(value: f32) :: SetComfortNoise;
-        set_eq_mid_boost(value: f32) :: SetEqMidBoost;
-        add_song(song_id: String) :: AddSong;
-        remove_song(song_id: usize) :: RemoveSong;
+    async fn start_model_download(&self) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::StartModelDownload).await
     }
 
     #[cfg(feature = "transcriber")]
-    impl_api_methods! {
-        // transcriber commands - no params
-        start_model_download :: StartModelDownload;
-        stop_word_detector :: StopWordDetector;
+    async fn add_word_mapping(
+        &self,
+        word: String,
+        song_index: usize,
+        source_description: String,
+        output_description: String,
+    ) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::AddWordMapping {
+            word,
+            song_index,
+            source_description,
+            output_description,
+        })
+        .await
+    }
 
-        // transcriber commands - tuple params
-        start_word_detector(node_id: u32) :: StartWordDetector;
-        remove_word_mapping(mapping_id: usize) :: RemoveWordMapping;
+    #[cfg(feature = "transcriber")]
+    async fn remove_word_mapping(&self, mapping_id: usize) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::RemoveWordMapping(mapping_id))
+            .await
+    }
 
-        // transcriber commands - struct params
-        add_word_mapping {
-            word: String,
-            song_index: usize,
-            source_description: String,
-            output_description: String
-        } -> AddWordMapping;
+    #[cfg(feature = "transcriber")]
+    async fn start_word_detector(&self, node_id: u32) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::StartWordDetector(node_id))
+            .await
+    }
+
+    #[cfg(feature = "transcriber")]
+    async fn stop_word_detector(&self) -> PlentyAPIResult<()> {
+        self.send_message(ClientCommand::StopWordDetector).await
     }
 }
-

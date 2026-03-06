@@ -102,10 +102,9 @@ pub struct DaemonApp {
 
 impl DaemonApp {
     pub fn new() -> Self {
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
-
-        crate::pipewire::spawn_pw_thread(cmd_rx, evt_tx);
+        // Create placeholder channels - will be replaced by start_pipewire()
+        let (cmd_tx, _) = std::sync::mpsc::channel();
+        let (_, evt_rx) = std::sync::mpsc::channel();
 
         let config = Config::load();
         let songs: Vec<Song> = config
@@ -157,6 +156,18 @@ impl DaemonApp {
             #[cfg(feature = "transcriber")]
             detector_match_rx: None,
         }
+    }
+
+    /// Explicitly start the PipeWire thread
+    /// Must be called after new() to establish PipeWire connection
+    pub fn start_pipewire(&mut self) {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let (evt_tx, evt_rx) = std::sync::mpsc::channel();
+
+        crate::pipewire::spawn_pw_thread(cmd_rx, evt_tx);
+
+        self.pw_cmd_tx = cmd_tx;
+        self.pw_evt_rx = evt_rx;
     }
 
     #[cfg(feature = "transcriber")]

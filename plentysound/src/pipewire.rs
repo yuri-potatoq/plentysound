@@ -55,8 +55,6 @@ pub enum PwEvent {
     PlaybackFinished,
 }
 
-// ── PipeWire thread ──────────────────────────────────────────────────────────
-
 pub fn spawn_pw_thread(
     cmd_rx: Receiver<PwCommand>,
     evt_tx: Sender<PwEvent>,

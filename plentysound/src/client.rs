@@ -1,19 +1,19 @@
 use crate::filebrowser::FileBrowser;
+use crate::log;
 use crate::protocol::{
-    socket_path, DaemonEvent, DaemonState, PlentyAPI, PlentyGlobalAPI, SinkInfo, SongInfo,
+    socket_path, DaemonEvent, DaemonState, PlentyAPI, PlentyAPIImpl, SinkInfo, SongInfo,
 };
-use crate::protocol;
 use crate::ui::interaction::InteractionManager;
 use anyhow::{Context, Result};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, MouseButton, MouseEvent,
-    MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event as CrossTermEvent, KeyCode, KeyEvent,
+    MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::{execute, terminal};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
-use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::Arc;
+use tokio::net::UnixStream;
 
 #[cfg(feature = "transcriber")]
 use crate::protocol::WordDetectorStatus;
@@ -62,12 +62,17 @@ pub struct ClientApp {
     // UI interaction state - rebuilt every frame
     pub interaction: InteractionManager,
 
-    protocol_api: Box<dyn protocol::PlentyAPI>,
+    protocol_api: Arc<dyn PlentyAPI>,
+}
+
+pub enum AppEvent {
+    DaemonEvent(DaemonEvent),
+    UIEvent(CrossTermEvent),
 }
 
 impl ClientApp {
     fn new_with_state(
-        protocol_api: Box<dyn protocol::PlentyAPI>,
+        protocol_api: Arc<dyn PlentyAPI>,
         state: DaemonState,
     ) -> Result<Self> {
         Ok(ClientApp {
@@ -92,61 +97,51 @@ impl ClientApp {
         })
     }
 
-    fn poll_daemon_events(&mut self) {
-        loop {
-            match self.protocol_api.get_daemon_event() {
-                Ok(Some(event)) => match event {
-                    DaemonEvent::State(s) => {
-                        #[cfg(feature = "transcriber")]
-                        {
-                            crate::log::log_info(&format!(
-                                "Client received State: detector_status={:?}",
-                                s.word_detector_status
-                            ));
-                            if let WordDetectorStatus::DownloadFailed(ref msg) =
-                                s.word_detector_status
-                            {
-                                self.status_message =
-                                    Some(format!("Model download failed: {}", msg));
-                            }
-                        }
-                        self.state = s;
+    fn handle_daemon_events(&mut self, evt: DaemonEvent) {
+        log::log_info(format!("CLIENT {:?}", evt).as_str());
+        match evt {
+            DaemonEvent::State(s) => {
+                #[cfg(feature = "transcriber")]
+                {
+                    crate::log::log_info(&format!(
+                        "Client received State: detector_status={:?}",
+                        s.word_detector_status
+                    ));
+                    if let WordDetectorStatus::DownloadFailed(ref msg) = s.word_detector_status {
+                        self.status_message = Some(format!("Model download failed: {}", msg));
                     }
-                    DaemonEvent::SinksUpdated(sinks) => {
-                        self.state.sinks = sinks;
-                        if self.state.selected_sink >= self.state.sinks.len()
-                            && !self.state.sinks.is_empty()
-                        {
-                            self.state.selected_sink = self.state.sinks.len() - 1;
-                        }
-                    }
-                    DaemonEvent::PlaybackFinished => {
-                        self.state.now_playing = None;
-                    }
-                    DaemonEvent::NowPlaying(np) => {
-                        self.state.now_playing = np;
-                    }
-                    DaemonEvent::Shutdown => {
-                        self.should_quit = true;
-                        return;
-                    }
-                    #[cfg(feature = "transcriber")]
-                    DaemonEvent::WordDetected(word) => {
-                        self.status_message = Some(format!("Word detected: \"{}\"", word));
-                    }
-                },
-                Ok(None) => break,
-                Err(_) => {
-                    self.should_quit = true;
-                    break;
                 }
+                self.state = s;
+            }
+            DaemonEvent::SinksUpdated(sinks) => {
+                self.state.sinks = sinks;
+                if self.state.selected_sink >= self.state.sinks.len()
+                    && !self.state.sinks.is_empty()
+                {
+                    self.state.selected_sink = self.state.sinks.len() - 1;
+                }
+            }
+            DaemonEvent::PlaybackFinished => {
+                self.state.now_playing = None;
+            }
+            DaemonEvent::NowPlaying(np) => {
+                self.state.now_playing = np;
+            }
+            DaemonEvent::Shutdown => {
+                self.should_quit = true;
+                return;
+            }
+            #[cfg(feature = "transcriber")]
+            DaemonEvent::WordDetected(word) => {
+                self.status_message = Some(format!("Word detected: \"{}\"", word));
             }
         }
     }
 
-    pub fn handle_event(&mut self, ev: Event) {
+    fn handle_ui_event(&mut self, ev: CrossTermEvent) {
+        log::log_info(format!("CLIENT {:?}", ev).as_str());
         match ev {
-            Event::Key(key) => {
+            CrossTermEvent::Key(key) => {
                 #[cfg(feature = "transcriber")]
                 if self.transcriber_overlay.is_some() {
                     self.handle_overlay_key(key);
@@ -158,7 +153,7 @@ impl ClientApp {
                     self.handle_main_key(key);
                 }
             }
-            Event::Mouse(mouse) => {
+            CrossTermEvent::Mouse(mouse) => {
                 #[cfg(feature = "transcriber")]
                 if self.transcriber_overlay.is_some() {
                     return;
@@ -168,6 +163,17 @@ impl ClientApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    pub fn handle_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::DaemonEvent(evt) => {
+                self.handle_daemon_events(evt);
+            }
+            AppEvent::UIEvent(evt) => {
+                self.handle_ui_event(evt);
+            }
         }
     }
 
@@ -184,7 +190,10 @@ impl ClientApp {
             KeyCode::Enter => self.activate(),
             KeyCode::Char('d') | KeyCode::Delete => self.delete_selected(),
             KeyCode::Char('r') => {
-                self.protocol_api.refresh_sinks().unwrap();
+                let api = Arc::clone(&self.protocol_api);
+                tokio::spawn(async move {
+                    let _ = api.refresh_sinks().await;
+                });
             }
             _ => {}
         }
@@ -208,9 +217,11 @@ impl ClientApp {
             KeyCode::Enter => {
                 let selected_path = self.file_browser.as_mut().and_then(|fb| fb.select());
                 if let Some(path) = selected_path {
-                    self.protocol_api
-                        .add_song(path.display().to_string())
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let path_str = path.display().to_string();
+                    tokio::spawn(async move {
+                        let _ = api.add_song(path_str).await;
+                    });
                     self.file_browser = None;
                 }
             }
@@ -291,7 +302,10 @@ impl ClientApp {
                                     if let Some(idx) =
                                         self.state.sinks.iter().position(|s| s.id == sink.id)
                                     {
-                                        self.protocol_api.select_sink(idx).ok();
+                                        let api = self.protocol_api.clone();
+                                        tokio::spawn(async move {
+                                            let _ = api.select_sink(idx).await;
+                                        });
                                     }
                                     self.transcriber_overlay =
                                         Some(TranscriberOverlay::EnterWord {
@@ -341,22 +355,29 @@ impl ClientApp {
                             }
                             KeyCode::Enter => {
                                 if selected < self.state.songs.len() {
-                                    self.protocol_api
-                                        .add_word_mapping(
-                                            word.clone(),
+                                    let api = self.protocol_api.clone();
+                                    let word_clone = word.clone();
+                                    let src_desc = self.detector_source_description
+                                        .clone()
+                                        .unwrap_or_default();
+                                    let out_desc = self.detector_output_description
+                                        .clone()
+                                        .unwrap_or_default();
+                                    let node_id = self.detector_source_node;
+
+                                    tokio::spawn(async move {
+                                        let _ = api.add_word_mapping(
+                                            word_clone,
                                             selected,
-                                            self.detector_source_description
-                                                .clone()
-                                                .unwrap_or_default(),
-                                            self.detector_output_description
-                                                .clone()
-                                                .unwrap_or_default(),
-                                        )
-                                        .ok();
-                                    // Start the detector with the selected source
-                                    if let Some(node_id) = self.detector_source_node {
-                                        self.protocol_api.start_word_detector(node_id).ok();
-                                    }
+                                            src_desc,
+                                            out_desc,
+                                        ).await;
+                                        // Start the detector with the selected source
+                                        if let Some(node) = node_id {
+                                            let _ = api.start_word_detector(node).await;
+                                        }
+                                    });
+
                                     self.transcriber_overlay = None;
                                     self.status_message = Some(format!(
                                         "Mapped \"{}\" -> {}",
@@ -392,14 +413,20 @@ impl ClientApp {
                 self.focus = Panel::Sinks;
                 let idx = hit.inner_y as usize;
                 if idx < self.state.sinks.len() {
-                    self.protocol_api.select_sink(idx).unwrap();
+                    let api = self.protocol_api.clone();
+                    tokio::spawn(async move {
+                        let _ = api.select_sink(idx).await;
+                    });
                 }
             }
             InteractionRegion::Volume => {
                 self.focus = Panel::Volume;
                 let vol = (hit.relative_x * 5.0).clamp(0.0, 5.0);
                 self.state.volume = vol;
-                self.protocol_api.set_volume(vol).unwrap();
+                let api = self.protocol_api.clone();
+                tokio::spawn(async move {
+                    let _ = api.set_volume(vol).await;
+                });
             }
             InteractionRegion::AudioFx => {
                 self.focus = Panel::AudioFx;
@@ -408,12 +435,18 @@ impl ClientApp {
                     // Noise control
                     let val = (hit.relative_x * 0.05).clamp(0.0, 0.05);
                     self.state.comfort_noise = val;
-                    self.protocol_api.set_comfort_noise(val).unwrap();
+                    let api = self.protocol_api.clone();
+                    tokio::spawn(async move {
+                        let _ = api.set_comfort_noise(val).await;
+                    });
                 } else if hit.inner_y == 1 {
                     // EQ control
                     let val = (hit.relative_x * 3.0).clamp(0.0, 3.0);
                     self.state.eq_mid_boost = val;
-                    self.protocol_api.set_eq_mid_boost(val).unwrap();
+                    let api = self.protocol_api.clone();
+                    tokio::spawn(async move {
+                        let _ = api.set_eq_mid_boost(val).await;
+                    });
                 }
             }
             InteractionRegion::AddButton => {
@@ -424,8 +457,11 @@ impl ClientApp {
                 self.focus = Panel::Songs;
                 let idx = hit.inner_y as usize;
                 if idx < self.state.songs.len() {
-                    self.protocol_api.select_song(idx).unwrap();
-                    self.protocol_api.play().unwrap();
+                    let api = self.protocol_api.clone();
+                    tokio::spawn(async move {
+                        let _ = api.select_song(idx).await;
+                        let _ = api.play().await;
+                    });
                 }
             }
             #[cfg(feature = "transcriber")]
@@ -511,20 +547,28 @@ impl ClientApp {
         match self.focus {
             Panel::Volume => {
                 self.state.volume = (self.state.volume - 0.05).clamp(0.0, 5.0);
-                self.protocol_api.set_volume(self.state.volume).unwrap();
+                let api = self.protocol_api.clone();
+                let vol = self.state.volume;
+                tokio::spawn(async move {
+                    let _ = api.set_volume(vol).await;
+                });
             }
             Panel::AudioFx => match self.selected_fx {
                 0 => {
                     self.state.comfort_noise = (self.state.comfort_noise - 0.005).clamp(0.0, 0.05);
-                    self.protocol_api
-                        .set_comfort_noise(self.state.comfort_noise)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let val = self.state.comfort_noise;
+                    tokio::spawn(async move {
+                        let _ = api.set_comfort_noise(val).await;
+                    });
                 }
                 1 => {
                     self.state.eq_mid_boost = (self.state.eq_mid_boost - 0.1).clamp(0.0, 3.0);
-                    self.protocol_api
-                        .set_eq_mid_boost(self.state.eq_mid_boost)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let val = self.state.eq_mid_boost;
+                    tokio::spawn(async move {
+                        let _ = api.set_eq_mid_boost(val).await;
+                    });
                 }
                 _ => {}
             },
@@ -536,20 +580,28 @@ impl ClientApp {
         match self.focus {
             Panel::Volume => {
                 self.state.volume = (self.state.volume + 0.05).clamp(0.0, 5.0);
-                self.protocol_api.set_volume(self.state.volume).unwrap();
+                let api = self.protocol_api.clone();
+                let vol = self.state.volume;
+                tokio::spawn(async move {
+                    let _ = api.set_volume(vol).await;
+                });
             }
             Panel::AudioFx => match self.selected_fx {
                 0 => {
                     self.state.comfort_noise = (self.state.comfort_noise + 0.005).clamp(0.0, 0.05);
-                    self.protocol_api
-                        .set_comfort_noise(self.state.comfort_noise)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let val = self.state.comfort_noise;
+                    tokio::spawn(async move {
+                        let _ = api.set_comfort_noise(val).await;
+                    });
                 }
                 1 => {
                     self.state.eq_mid_boost = (self.state.eq_mid_boost + 0.1).clamp(0.0, 3.0);
-                    self.protocol_api
-                        .set_eq_mid_boost(self.state.eq_mid_boost)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let val = self.state.eq_mid_boost;
+                    tokio::spawn(async move {
+                        let _ = api.set_eq_mid_boost(val).await;
+                    });
                 }
                 _ => {}
             },
@@ -562,17 +614,21 @@ impl ClientApp {
             Panel::Sinks => {
                 if self.state.selected_sink > 0 {
                     self.state.selected_sink -= 1;
-                    self.protocol_api
-                        .select_sink(self.state.selected_sink)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let idx = self.state.selected_sink;
+                    tokio::spawn(async move {
+                        let _ = api.select_sink(idx).await;
+                    });
                 }
             }
             Panel::Songs => {
                 if self.state.selected_song > 0 {
                     self.state.selected_song -= 1;
-                    self.protocol_api
-                        .select_song(self.state.selected_song)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let idx = self.state.selected_song;
+                    tokio::spawn(async move {
+                        let _ = api.select_song(idx).await;
+                    });
                     #[cfg(feature = "transcriber")]
                     {
                         self.selected_word_binding = 0;
@@ -601,9 +657,11 @@ impl ClientApp {
                     && self.state.selected_sink < self.state.sinks.len() - 1
                 {
                     self.state.selected_sink += 1;
-                    self.protocol_api
-                        .select_sink(self.state.selected_sink)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let idx = self.state.selected_sink;
+                    tokio::spawn(async move {
+                        let _ = api.select_sink(idx).await;
+                    });
                 }
             }
             Panel::Songs => {
@@ -611,9 +669,11 @@ impl ClientApp {
                     && self.state.selected_song < self.state.songs.len() - 1
                 {
                     self.state.selected_song += 1;
-                    self.protocol_api
-                        .select_song(self.state.selected_song)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let idx = self.state.selected_song;
+                    tokio::spawn(async move {
+                        let _ = api.select_song(idx).await;
+                    });
                     #[cfg(feature = "transcriber")]
                     {
                         self.selected_word_binding = 0;
@@ -642,7 +702,10 @@ impl ClientApp {
                 self.file_browser = Some(FileBrowser::new());
             }
             Panel::Songs => {
-                self.protocol_api.play().unwrap();
+                let api = self.protocol_api.clone();
+                tokio::spawn(async move {
+                    let _ = api.play().await;
+                });
             }
             #[cfg(feature = "transcriber")]
             Panel::WordDetectorButton => {
@@ -656,7 +719,10 @@ impl ClientApp {
     fn activate_word_detector(&mut self) {
         match &self.state.word_detector_status {
             WordDetectorStatus::Unavailable | WordDetectorStatus::DownloadFailed(_) => {
-                self.protocol_api.start_model_download().ok();
+                let api = self.protocol_api.clone();
+                tokio::spawn(async move {
+                    let _ = api.start_model_download().await;
+                });
                 self.status_message = Some("Starting model download...".to_string());
             }
             WordDetectorStatus::Downloading => {
@@ -677,9 +743,11 @@ impl ClientApp {
         match self.focus {
             Panel::Songs => {
                 if !self.state.songs.is_empty() {
-                    self.protocol_api
-                        .remove_song(self.state.selected_song)
-                        .unwrap();
+                    let api = self.protocol_api.clone();
+                    let idx = self.state.selected_song;
+                    tokio::spawn(async move {
+                        let _ = api.remove_song(idx).await;
+                    });
                 }
             }
             #[cfg(feature = "transcriber")]
@@ -688,7 +756,10 @@ impl ClientApp {
                 let count = bindings.len();
                 if let Some(&(global_idx, _)) = bindings.get(self.selected_word_binding) {
                     drop(bindings);
-                    self.protocol_api.remove_word_mapping(global_idx).ok();
+                    let api = self.protocol_api.clone();
+                    tokio::spawn(async move {
+                        let _ = api.remove_word_mapping(global_idx).await;
+                    });
                     if self.selected_word_binding > 0 && self.selected_word_binding >= count - 1 {
                         self.selected_word_binding -= 1;
                     }
@@ -739,9 +810,10 @@ impl ClientApp {
     }
 }
 
-fn connect_to_daemon() -> Result<UnixStream> {
+async fn connect_to_daemon() -> Result<UnixStream> {
     let path = socket_path();
     UnixStream::connect(&path)
+        .await
         .with_context(|| format!("Cannot connect to daemon at {}", path.display()))
 }
 
@@ -760,40 +832,6 @@ fn spawn_daemon() -> Result<()> {
         .spawn()
         .context("Failed to spawn daemon process")?;
     Ok(())
-}
-
-pub fn run_or_start() -> Result<()> {
-    let stream = match connect_to_daemon() {
-        Ok(s) => s,
-        Err(_) => {
-            spawn_daemon()?;
-            let path = socket_path();
-            let mut connected = None;
-            for _ in 0..50 {
-                std::thread::sleep(Duration::from_millis(100));
-                if let Ok(s) = UnixStream::connect(&path) {
-                    connected = Some(s);
-                    break;
-                }
-            }
-            connected.context("Daemon did not start in time")?
-        }
-    };
-
-    let api = PlentyGlobalAPI::new(stream);
-
-    let initial_event = api
-        .blocking()
-        .get_daemon_event()
-        .context("Failed to receive initial state from daemon")?;
-
-    let state = match initial_event {
-        Some(DaemonEvent::State(s)) => s,
-        other => anyhow::bail!("Expected State event from daemon, got {:?}", other),
-    };
-
-    let mut app = ClientApp::new_with_state(Box::new(api.nonblocking()), state)?;
-    run_tui(&mut app)
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
@@ -816,7 +854,11 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
     Ok(())
 }
 
-fn run_tui(app: &mut ClientApp) -> Result<()> {
+async fn run_tui_async(app: &mut ClientApp, daemon_api: Arc<dyn PlentyAPI>) -> Result<()> {
+    use crossterm::event::EventStream;
+    use crate::event::DaemonEventStream;
+    use futures::StreamExt;
+
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = terminal::disable_raw_mode();
@@ -829,35 +871,33 @@ fn run_tui(app: &mut ClientApp) -> Result<()> {
     }));
 
     let mut terminal = setup_terminal()?;
+    terminal.draw(|f| crate::ui::draw(f, app))?;
 
-    // ratatui::run(|terminal| {
-    //     loop {
-    //         if let Err(err) = terminal.draw(|f| crate::ui::draw(f, app)) {
-    //             return Err(anyhow::anyhow!("fail to init draw on terminal: #{err}"));
-    //         }
-
-    //         if let Some(ev) = crate::event::poll_event(Duration::from_millis(50)) {
-    //             app.handle_event(ev);
-    //         }
-
-    //         app.poll_daemon_events();
-
-    //         if app.should_quit {
-    //             break;
-    //         }
-    //     }
-
-    //     Ok(())
-    // })?;
+    let mut ui_events = EventStream::new();
+    let mut daemon_events = DaemonEventStream::new(daemon_api);
 
     loop {
-        terminal.draw(|f| crate::ui::draw(f, app))?;
+        tokio::select! {
+            Some(ui_result) = ui_events.next() => {
+                match ui_result {
+                    Ok(event) => {
+                        app.handle_event(AppEvent::UIEvent(event));
+                        terminal.draw(|f| crate::ui::draw(f, app))?;
+                    }
+                    Err(e) => {
+                        eprintln!("Error reading UI event: {}", e);
+                        break;
+                    }
+                }
+            }
 
-        if let Some(ev) = crate::event::poll_event(Duration::from_millis(50)) {
-            app.handle_event(ev);
+            Some(daemon_event) = daemon_events.next() => {
+                app.handle_event(AppEvent::DaemonEvent(daemon_event));
+                terminal.draw(|f| crate::ui::draw(f, app))?;
+            }
+
+            else => break,
         }
-
-        app.poll_daemon_events();
 
         if app.should_quit {
             break;
@@ -868,20 +908,54 @@ fn run_tui(app: &mut ClientApp) -> Result<()> {
     Ok(())
 }
 
-pub fn send_stop() -> Result<()> {
-    let stream = connect_to_daemon().context("No daemon is running")?;
-    let api = PlentyGlobalAPI::new(stream);
+pub async fn run_or_start_async() -> Result<()> {
+    let stream = match connect_to_daemon().await {
+        Ok(s) => s,
+        Err(_) => {
+            spawn_daemon()?;
+            let path = socket_path();
+            let mut connected = None;
+            for _ in 0..50 {
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                if let Ok(s) = UnixStream::connect(&path).await {
+                    connected = Some(s);
+                    break;
+                }
+            }
+            connected.context("Daemon did not start in time")?
+        }
+    };
+
+    let api: Arc<dyn PlentyAPI> = Arc::new(PlentyAPIImpl::new(stream));
+
+    let initial_event = api
+        .get_daemon_event()
+        .await
+        .context("Failed to receive initial state from daemon")?;
+
+    let state = match initial_event {
+        Some(DaemonEvent::State(s)) => s,
+        other => anyhow::bail!("Expected State event from daemon, got {:?}", other),
+    };
+
+    let mut app = ClientApp::new_with_state(api.clone(), state)?;
+    run_tui_async(&mut app, api).await
+}
+
+pub async fn send_stop() -> Result<()> {
+    let stream = connect_to_daemon().await.context("No daemon is running")?;
+    let api: Arc<dyn PlentyAPI> = Arc::new(PlentyAPIImpl::new(stream));
 
     // Must read the initial State the daemon sends on connect,
     // otherwise the daemon's handle_new_client bails before spawning
     // the reader thread and our Quit command is never processed.
     let _initial = api
-        .blocking()
         .get_daemon_event()
+        .await
         .context("Failed to receive initial state from daemon")?;
 
-    api.blocking()
-        .quit()
+    api.quit()
+        .await
         .context("Failed to send quit command")?;
 
     println!("Sent stop signal to daemon.");
