@@ -1,4 +1,5 @@
-use crate::client::{ClientApp, Panel};
+use crate::client::{ClientApp, ClientAppState, Panel};
+use crate::protocol::PlentyAPI;
 use crate::ui::interaction::{InteractionManager, InteractionRegion};
 use crate::widgets::bars::{AudioFxBar, AudioFxBarProps, VolumeBar, VolumeBarProps};
 use crate::widgets::buttons::{AddButton, AddButtonProps};
@@ -27,9 +28,9 @@ use crate::protocol::WordDetectorStatus;
 ///
 /// Orchestrates the rendering of all UI components by creating widget instances
 /// and delegating to specialized rendering functions for layout and composition.
-pub fn draw(f: &mut Frame, app: &mut ClientApp) {
+pub fn draw(f: &mut Frame, app_state: &mut ClientAppState) {
     // Reset interaction manager for this frame
-    app.interaction = InteractionManager::new();
+    app_state.interaction = InteractionManager::new();
 
     let size = f.area();
 
@@ -55,23 +56,23 @@ pub fn draw(f: &mut Frame, app: &mut ClientApp) {
         ])
         .split(main_chunks[0]);
 
-    app.interaction.register(InteractionRegion::Sinks, left_chunks[0]);
-    app.interaction.register(InteractionRegion::Volume, left_chunks[1]);
-    app.interaction.register(InteractionRegion::AudioFx, left_chunks[2]);
+    app_state.interaction.register(InteractionRegion::Sinks, left_chunks[0]);
+    app_state.interaction.register(InteractionRegion::Volume, left_chunks[1]);
+    app_state.interaction.register(InteractionRegion::AudioFx, left_chunks[2]);
 
-    draw_sinks_panel(f, app, left_chunks[0]);
-    draw_volume_bar(f, app, left_chunks[1]);
-    draw_audio_fx_panel(f, app, left_chunks[2]);
-    draw_right_panel(f, app, main_chunks[1]);
+    draw_sinks_panel(f, app_state, left_chunks[0]);
+    draw_volume_bar(f, app_state, left_chunks[1]);
+    draw_audio_fx_panel(f, app_state, left_chunks[2]);
+    draw_right_panel(f, app_state, main_chunks[1]);
 
-    if let Some(msg) = &app.status_message {
+    if let Some(msg) = &app_state.status_message {
         let help = Paragraph::new(Line::from(Span::styled(
             msg.as_str(),
             Style::default().fg(Color::Red),
         )));
         f.render_widget(help, help_area);
     } else {
-        let help_text = help_text_for_state(app);
+        let help_text = help_text_for_state(app_state);
         let help = Paragraph::new(Line::from(Span::styled(
             help_text,
             Style::default().fg(Color::DarkGray),
@@ -79,72 +80,72 @@ pub fn draw(f: &mut Frame, app: &mut ClientApp) {
         f.render_widget(help, help_area);
     }
 
-    if let Some(fb) = &app.file_browser {
+    if let Some(fb) = &app_state.file_browser {
         draw_file_browser(f, fb, size);
     }
 
     #[cfg(feature = "transcriber")]
-    if let Some(overlay) = &app.transcriber_overlay {
+    if let Some(overlay) = &app_state.transcriber_overlay {
         match overlay {
             TranscriberOverlay::SelectSource { selected } => {
-                draw_source_select_overlay(f, app, size, *selected);
+                draw_source_select_overlay(f, app_state, size, *selected);
             }
             TranscriberOverlay::SelectOutput { selected } => {
-                draw_output_select_overlay(f, app, size, *selected);
+                draw_output_select_overlay(f, app_state, size, *selected);
             }
             TranscriberOverlay::EnterWord { input } => {
                 draw_word_input_overlay(f, size, input);
             }
             TranscriberOverlay::PickSong { word, selected } => {
-                draw_song_picker_overlay(f, app, size, word, *selected);
+                draw_song_picker_overlay(f, app_state, size, word, *selected);
             }
         }
     }
 }
 
-fn help_text_for_state(app: &ClientApp) -> &'static str {
-    if app.file_browser.is_some() {
+fn help_text_for_state(app_state: &ClientAppState) -> &'static str {
+    if app_state.file_browser.is_some() {
         return "[Up/Down] Navigate  [Enter] Open  [Backspace] Parent dir  [Esc] Close";
     }
     #[cfg(feature = "transcriber")]
-    if app.transcriber_overlay.is_some() {
+    if app_state.transcriber_overlay.is_some() {
         return "[Up/Down] Navigate  [Enter] Select  [Esc] Close";
     }
     #[cfg(feature = "transcriber")]
-    if app.focus == Panel::WordBindings {
+    if app_state.focus == Panel::WordBindings {
         return "[Left/Right] Switch panel  [Up/Down] Navigate  [d] Delete binding  [Tab/Shift+Tab] Cycle panels";
     }
     "[Left/Right] Switch panel  [Up/Down] Navigate  [Enter] Select  [d] Delete song  [r] Refresh  [Tab/Shift+Tab] Cycle  [q] Quit"
 }
 
-fn draw_sinks_panel(f: &mut Frame, app: &ClientApp, area: Rect) {
+fn draw_sinks_panel(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
     let widget = SinkList::new(SinkListProps {
-        sinks: app.sinks(),
-        selected: app.selected_sink(),
-        focused: app.focus == Panel::Sinks,
+        sinks: &app_state.daemon_state.sinks,
+        selected: app_state.daemon_state.selected_sink,
+        focused: app_state.focus == Panel::Sinks,
     });
     widget.render_with_tooltip(f, area);
 }
 
-fn draw_volume_bar(f: &mut Frame, app: &ClientApp, area: Rect) {
+fn draw_volume_bar(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
     let widget = VolumeBar::new(VolumeBarProps {
-        volume: app.volume(),
-        focused: app.focus == Panel::Volume,
+        volume: app_state.daemon_state.volume,
+        focused: app_state.focus == Panel::Volume,
     });
     f.render_widget(&widget, area);
 }
 
-fn draw_audio_fx_panel(f: &mut Frame, app: &ClientApp, area: Rect) {
+fn draw_audio_fx_panel(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
     let widget = AudioFxBar::new(AudioFxBarProps {
-        comfort_noise: app.comfort_noise(),
-        eq_mid_boost: app.eq_mid_boost(),
-        focused: app.focus == Panel::AudioFx,
-        selected: app.selected_fx,
+        comfort_noise: app_state.daemon_state.comfort_noise,
+        eq_mid_boost: app_state.daemon_state.eq_mid_boost,
+        focused: app_state.focus == Panel::AudioFx,
+        selected: app_state.selected_fx,
     });
     f.render_widget(&widget, area);
 }
 
-fn draw_right_panel(f: &mut Frame, app: &mut ClientApp, area: Rect) {
+fn draw_right_panel(f: &mut Frame, app_state: &mut ClientAppState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(1)])
@@ -152,7 +153,7 @@ fn draw_right_panel(f: &mut Frame, app: &mut ClientApp, area: Rect) {
 
     let button_row = chunks[0];
     let songs_area = chunks[1];
-    app.interaction.register(InteractionRegion::Songs, songs_area);
+    app_state.interaction.register(InteractionRegion::Songs, songs_area);
 
     #[cfg(feature = "transcriber")]
     {
@@ -162,43 +163,43 @@ fn draw_right_panel(f: &mut Frame, app: &mut ClientApp, area: Rect) {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(button_row);
 
-        app.interaction.register(InteractionRegion::AddButton, btn_chunks[0]);
-        app.interaction.register(InteractionRegion::WordDetectorButton, btn_chunks[1]);
+        app_state.interaction.register(InteractionRegion::AddButton, btn_chunks[0]);
+        app_state.interaction.register(InteractionRegion::WordDetectorButton, btn_chunks[1]);
 
-        draw_add_button(f, app, btn_chunks[0]);
-        draw_word_detector_button(f, app, btn_chunks[1]);
+        draw_add_button(f, app_state, btn_chunks[0]);
+        draw_word_detector_button(f, app_state, btn_chunks[1]);
     }
 
     #[cfg(not(feature = "transcriber"))]
     {
-        app.interaction.register(InteractionRegion::AddButton, button_row);
-        draw_add_button(f, app, button_row);
+        app_state.interaction.register(InteractionRegion::AddButton, button_row);
+        draw_add_button(f, app_state, button_row);
     }
 
-    draw_songs_panel(f, app, songs_area);
+    draw_songs_panel(f, app_state, songs_area);
 }
 
-fn draw_add_button(f: &mut Frame, app: &ClientApp, area: Rect) {
+fn draw_add_button(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
     let widget = AddButton::new(AddButtonProps {
-        focused: app.focus == Panel::AddButton,
+        focused: app_state.focus == Panel::AddButton,
     });
     f.render_widget(&widget, area);
 }
 
 #[cfg(feature = "transcriber")]
-fn draw_word_detector_button(f: &mut Frame, app: &ClientApp, area: Rect) {
+fn draw_word_detector_button(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
     let widget = WordDetectorButton::new(WordDetectorButtonProps {
-        focused: app.focus == Panel::WordDetectorButton,
-        status: app.state.word_detector_status.clone(),
+        focused: app_state.focus == Panel::WordDetectorButton,
+        status: app_state.daemon_state.word_detector_status.clone(),
     });
     f.render_widget(&widget, area);
 }
 
-fn draw_songs_panel(f: &mut Frame, app: &mut ClientApp, area: Rect) {
+fn draw_songs_panel(f: &mut Frame, app_state: &mut ClientAppState, area: Rect) {
     #[cfg(feature = "transcriber")]
     {
         let show_bindings = matches!(
-            app.state.word_detector_status,
+            app_state.daemon_state.word_detector_status,
             WordDetectorStatus::Ready | WordDetectorStatus::Running
         );
         if show_bindings {
@@ -206,33 +207,43 @@ fn draw_songs_panel(f: &mut Frame, app: &mut ClientApp, area: Rect) {
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
                 .split(area);
-            app.interaction.register(InteractionRegion::Songs, h_chunks[0]);
-            app.interaction.register(InteractionRegion::WordBindings, h_chunks[1]);
-            draw_song_list(f, app, h_chunks[0]);
-            draw_word_bindings_panel(f, app, h_chunks[1]);
+            app_state.interaction.register(InteractionRegion::Songs, h_chunks[0]);
+            app_state.interaction.register(InteractionRegion::WordBindings, h_chunks[1]);
+            draw_song_list(f, app_state, h_chunks[0]);
+            draw_word_bindings_panel(f, app_state, h_chunks[1]);
             return;
         }
     }
-    draw_song_list(f, app, area);
+    draw_song_list(f, app_state, area);
 }
 
-fn draw_song_list(f: &mut Frame, app: &ClientApp, area: Rect) {
+fn draw_song_list(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
     let widget = SongList::new(SongListProps {
-        songs: app.songs(),
-        selected: app.selected_song(),
-        now_playing: app.now_playing(),
-        focused: app.focus == Panel::Songs,
+        songs: &app_state.daemon_state.songs,
+        selected: app_state.daemon_state.selected_song,
+        now_playing: app_state.daemon_state.now_playing.as_deref(),
+        focused: app_state.focus == Panel::Songs,
     });
     f.render_widget(&widget, area);
 }
 
 #[cfg(feature = "transcriber")]
-fn draw_word_bindings_panel(f: &mut Frame, app: &ClientApp, area: Rect) {
-    let bindings = app.bindings_for_selected_song();
+fn draw_word_bindings_panel(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
+    let bindings: Vec<(usize, &crate::protocol::WordMapping)> = if !app_state.daemon_state.songs.is_empty() {
+        let selected_path = &app_state.daemon_state.songs[app_state.daemon_state.selected_song].path;
+        app_state.daemon_state
+            .word_mappings
+            .iter()
+            .enumerate()
+            .filter(|(_, wm)| wm.song_path == *selected_path)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let widget = WordBindingsList::new(WordBindingsListProps {
         bindings: &bindings,
-        selected: app.selected_word_binding,
-        focused: app.focus == Panel::WordBindings,
+        selected: app_state.selected_word_binding,
+        focused: app_state.focus == Panel::WordBindings,
     });
     f.render_widget(&widget, area);
 }
@@ -243,9 +254,9 @@ fn draw_file_browser(f: &mut Frame, fb: &crate::filebrowser::FileBrowser, area: 
 }
 
 #[cfg(feature = "transcriber")]
-fn draw_source_select_overlay(f: &mut Frame, app: &ClientApp, area: Rect, selected: usize) {
-    let input_sinks: Vec<_> = app
-        .sinks()
+fn draw_source_select_overlay(f: &mut Frame, app_state: &ClientAppState, area: Rect, selected: usize) {
+    let input_sinks: Vec<_> = app_state.daemon_state
+        .sinks
         .iter()
         .filter(|s| s.kind == "Input")
         .map(|s| s.description.clone())
@@ -260,9 +271,9 @@ fn draw_source_select_overlay(f: &mut Frame, app: &ClientApp, area: Rect, select
 }
 
 #[cfg(feature = "transcriber")]
-fn draw_output_select_overlay(f: &mut Frame, app: &ClientApp, area: Rect, selected: usize) {
-    let output_sinks: Vec<_> = app
-        .sinks()
+fn draw_output_select_overlay(f: &mut Frame, app_state: &ClientAppState, area: Rect, selected: usize) {
+    let output_sinks: Vec<_> = app_state.daemon_state
+        .sinks
         .iter()
         .filter(|s| s.kind == "Output")
         .map(|s| s.description.clone())
@@ -289,13 +300,13 @@ fn draw_word_input_overlay(f: &mut Frame, area: Rect, input: &crate::textinput::
 #[cfg(feature = "transcriber")]
 fn draw_song_picker_overlay(
     f: &mut Frame,
-    app: &ClientApp,
+    app_state: &ClientAppState,
     area: Rect,
     word: &str,
     selected: usize,
 ) {
-    let song_names: Vec<_> = app
-        .songs()
+    let song_names: Vec<_> = app_state.daemon_state
+        .songs
         .iter()
         .map(|song| song.name.clone())
         .collect();

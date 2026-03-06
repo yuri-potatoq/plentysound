@@ -127,7 +127,7 @@ impl DaemonApp {
         #[cfg(feature = "transcriber")]
         let word_mappings = Self::load_word_mappings(&config, &songs);
         #[cfg(feature = "transcriber")]
-        crate::log::log_info(&format!("Loaded {} word mappings from config", word_mappings.len()));
+        crate::log::log_info(format!("Loaded {} word mappings from config", word_mappings.len()));
 
         #[cfg(feature = "transcriber")]
         let word_detector_status = if crate::protocol::model_path().exists() {
@@ -341,10 +341,10 @@ impl DaemonApp {
             }
             #[cfg(feature = "transcriber")]
             ClientCommand::ModelDownloadComplete => {
-                crate::log::log_info("ModelDownloadComplete: setting status to Ready");
+                crate::log::log_info("ModelDownloadComplete: setting status to Ready".to_string());
                 self.word_detector_status = WordDetectorStatus::Ready;
                 let snap = self.snapshot();
-                crate::log::log_info(&format!(
+                crate::log::log_info(format!(
                     "ModelDownloadComplete: snapshot status = {:?}",
                     snap.word_detector_status
                 ));
@@ -421,7 +421,7 @@ impl DaemonApp {
                 });
             }
             Err(e) => {
-                crate::log::log_error(&format!("Failed to decode {}: {e}", song.name));
+                crate::log::log_error(format!("Failed to decode {}: {e}", song.name));
             }
         }
     }
@@ -470,7 +470,7 @@ impl DaemonApp {
 
         if let Some(node) = input_node {
             let node_id = node.id;
-            crate::log::log_info(&format!(
+            crate::log::log_info(format!(
                 "Auto-starting detector with input node {} ({})",
                 node_id, node.description
             ));
@@ -480,7 +480,7 @@ impl DaemonApp {
 
     #[cfg(feature = "transcriber")]
     fn start_detector(&mut self, node_id: u32) {
-        crate::log::log_info(&format!("start_detector called with node_id={}", node_id));
+        crate::log::log_info(format!("start_detector called with node_id={}", node_id));
         self.stop_detector();
 
         let model = crate::protocol::model_path();
@@ -488,11 +488,11 @@ impl DaemonApp {
         let keywords: Vec<String> = self.word_mappings.iter().map(|wm| wm.word.clone()).collect();
 
         if keywords.is_empty() {
-            crate::log::log_info("start_detector: no keywords, returning");
+            crate::log::log_info("start_detector: no keywords, returning".to_string());
             return;
         }
 
-        crate::log::log_info(&format!(
+        crate::log::log_info(format!(
             "Starting detector: model={}, keywords={:?}, node={}",
             model_str, keywords, node_id
         ));
@@ -505,29 +505,29 @@ impl DaemonApp {
         self.word_detector_status = WordDetectorStatus::Running;
 
         std::thread::spawn(move || {
-            crate::log::log_info("Detector thread started");
+            crate::log::log_info("Detector thread started".to_string());
             if let Err(e) = plentysound_transcriber::detector::run_detector(
                 &model_str,
                 &keywords,
                 node_id,
                 stop_rx,
                 move |word| {
-                    crate::log::log_info(&format!("Detector matched word: \"{}\"", word));
+                    crate::log::log_info(format!("Detector matched word: \"{}\"", word));
                     let _ = match_tx.send(word);
                 },
                 |msg| {
-                    crate::log::log_info(msg);
+                    crate::log::log_info(msg.to_string());
                 },
             ) {
-                crate::log::log_error(&format!("Detector error: {e:#}"));
+                crate::log::log_error(format!("Detector error: {e:#}"));
             }
-            crate::log::log_info("Detector thread exiting");
+            crate::log::log_info("Detector thread exiting".to_string());
         });
     }
 
     #[cfg(feature = "transcriber")]
     fn stop_detector(&mut self) {
-        crate::log::log_info("stop_detector called");
+        crate::log::log_info("stop_detector called".to_string());
         if let Some(tx) = self.detector_stop_tx.take() {
             let _ = tx.send(());
         }

@@ -73,7 +73,7 @@ pub async fn run_daemon() -> Result<()> {
                         ).await;
                     }
                     Err(e) => {
-                        log::log_error(&format!("Accept error: {e}"));
+                        log::log_error(format!("Accept error: {e}"));
                     }
                 }
             }
@@ -81,15 +81,15 @@ pub async fn run_daemon() -> Result<()> {
             // Wait for new commands received to be processed here
             // so we dont need to pass app everywhere with an Arc<Mutex<T>>.
             Some(cmd) = cmd_rx.recv() => {
-                log::log_info(&format!("Processing command: {:?}", cmd));
+                log::log_info(format!("Processing command: {:?}", cmd));
                 let events = app.apply_command(cmd);
-                log::log_info(&format!(
+                log::log_info(format!(
                     "Command produced {} events, broadcasting",
                     events.len()
                 ));
 
                 for (i, event) in events.iter().enumerate() {
-                    log::log_info(&format!("  Event {}: {:?}", i, event));
+                    log::log_info(format!("  Event {}: {:?}", i, event));
                     if matches!(event, DaemonEvent::Shutdown) {
                         shutdown.store(true, Ordering::SeqCst);
                     }
@@ -133,16 +133,16 @@ pub async fn run_daemon() -> Result<()> {
                 {
                     if app.word_detector_status == WordDetectorStatus::Downloading && !download_spawned {
                         download_spawned = true;
-                        log::log_info("Spawning model download thread");
+                        log::log_info("Spawning model download thread".to_string());
                         let dl_cmd_tx = cmd_tx.clone();
                         tokio::task::spawn_blocking(move || {
                             match download_model() {
                                 Ok(()) => {
-                                    log::log_info("Download thread: sending ModelDownloadComplete");
+                                    log::log_info("Download thread: sending ModelDownloadComplete".to_string());
                                     let _ = dl_cmd_tx.blocking_send(ClientCommand::ModelDownloadComplete);
                                 }
                                 Err(e) => {
-                                    log::log_error(&format!("Download thread failed: {e:#}"));
+                                    log::log_error(format!("Download thread failed: {e:#}"));
                                     let _ = dl_cmd_tx.blocking_send(ClientCommand::ModelDownloadFailed(e.to_string()));
                                 }
                             }
@@ -163,12 +163,12 @@ pub async fn run_daemon() -> Result<()> {
             }
 
             _ = sigint.recv() => {
-                log::log_info("Received SIGINT");
+                log::log_info("Received SIGINT".to_string());
                 shutdown.store(true, Ordering::SeqCst);
             }
 
             _ = sigterm.recv() => {
-                log::log_info("Received SIGTERM");
+                log::log_info("Received SIGTERM".to_string());
                 shutdown.store(true, Ordering::SeqCst);
             }
         }
@@ -206,11 +206,11 @@ async fn handle_new_client(
         .send_daemon_event(DaemonEvent::State(snapshot))
         .await
     {
-        log::log_error(&format!("Failed to send initial state: {:?}", e));
+        log::log_error(format!("Failed to send initial state: {:?}", e));
         return;
     }
 
-    log::log_info("Client connected, initial state sent");
+    log::log_info("Client connected, initial state sent".to_string());
 
     // Spawn reader task - uses ClientCommandStream
     let reader_api = Arc::clone(&api);
@@ -218,7 +218,7 @@ async fn handle_new_client(
         let mut cmd_stream = crate::event::ClientCommandStream::new(reader_api);
         while let Some(cmd) = cmd_stream.next().await {
             if cmd_tx.send(cmd).await.is_err() {
-                log::log_info("Reader task: command channel closed, exiting");
+                log::log_info("Reader task: command channel closed, exiting".to_string());
                 break;
             }
         }
@@ -232,22 +232,22 @@ async fn handle_new_client(
         while let Some(event_result) = event_stream.next().await {
             match event_result {
                 Ok(event) => {
-                    log::log_info(&format!("Writer task: sending event {:?}", event));
+                    log::log_info(format!("Writer task: sending event {:?}", event));
                     let is_shutdown = matches!(event, DaemonEvent::Shutdown);
 
                     match writer_api.send_daemon_event(event).await {
                         Ok(_) => {
-                            log::log_info("Writer task: event sent successfully");
+                            log::log_info("Writer task: event sent successfully".to_string());
                         }
                         Err(e) => {
                             // BrokenPipe is expected when a client disconnects
                             if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
                                 if io_err.kind() == std::io::ErrorKind::BrokenPipe {
-                                    log::log_info("Writer task: client disconnected (BrokenPipe)");
+                                    log::log_info("Writer task: client disconnected (BrokenPipe)".to_string());
                                     break;
                                 }
                             }
-                            log::log_error(&format!(
+                            log::log_error(format!(
                                 "Writer task: error broadcasting event: {:?}",
                                 e
                             ));
@@ -260,7 +260,7 @@ async fn handle_new_client(
                     }
                 }
                 Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(skipped)) => {
-                    log::log_error(&format!(
+                    log::log_error(format!(
                         "Writer task: lagged behind, skipped {} events",
                         skipped
                     ));
@@ -268,7 +268,7 @@ async fn handle_new_client(
                 }
             }
         }
-        log::log_info("Writer task: exiting");
+        log::log_info("Writer task: exiting".to_string());
     });
 }
 
@@ -297,16 +297,16 @@ async fn update_tray_np(tray_np: &Arc<std::sync::Mutex<Option<String>>>, event: 
 fn download_model() -> anyhow::Result<()> {
     use crate::protocol::{default_model_dir, MODEL_ASSET_NAME, MODEL_REPO};
 
-    log::log_info("Model download started");
+    log::log_info("Model download started".to_string());
 
     let model_dir = default_model_dir();
-    log::log_info(&format!("Model directory: {}", model_dir.display()));
+    log::log_info(format!("Model directory: {}", model_dir.display()));
     std::fs::create_dir_all(&model_dir)
         .with_context(|| format!("Failed to create model directory: {}", model_dir.display()))?;
 
     // Query GitHub API for latest release
     let api_url = format!("https://api.github.com/repos/{MODEL_REPO}/releases/latest");
-    log::log_info(&format!("Querying GitHub API: {}", api_url));
+    log::log_info(format!("Querying GitHub API: {}", api_url));
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .timeout_global(Some(std::time::Duration::from_secs(120)))
@@ -321,7 +321,7 @@ fn download_model() -> anyhow::Result<()> {
         .body_mut()
         .read_to_string()
         .context("Failed to read GitHub releases response")?;
-    log::log_info(&format!("GitHub API response length: {} bytes", body.len()));
+    log::log_info(format!("GitHub API response length: {} bytes", body.len()));
 
     let response: serde_json::Value =
         serde_json::from_str(&body).context("Failed to parse GitHub releases response")?;
@@ -331,7 +331,7 @@ fn download_model() -> anyhow::Result<()> {
         .as_array()
         .context("No assets in release")?;
 
-    log::log_info(&format!(
+    log::log_info(format!(
         "Found {} assets, looking for '{}'",
         assets.len(),
         MODEL_ASSET_NAME
@@ -349,7 +349,7 @@ fn download_model() -> anyhow::Result<()> {
         .as_str()
         .context("No download URL for asset")?;
 
-    log::log_info(&format!("Downloading asset from: {}", download_url));
+    log::log_info(format!("Downloading asset from: {}", download_url));
 
     // Download the asset (5 min timeout for large files)
     let dest_file = model_dir.join(MODEL_ASSET_NAME);
@@ -369,7 +369,7 @@ fn download_model() -> anyhow::Result<()> {
     let bytes_written = std::io::copy(&mut response.body_mut().as_reader(), &mut file)
         .context("Failed to write downloaded file")?;
     drop(file);
-    log::log_info(&format!(
+    log::log_info(format!(
         "Downloaded {} bytes to {}",
         bytes_written,
         dest_file.display()
@@ -377,7 +377,7 @@ fn download_model() -> anyhow::Result<()> {
 
     // Extract: determine extraction method by file extension
     let asset_name = MODEL_ASSET_NAME;
-    log::log_info(&format!(
+    log::log_info(format!(
         "Extracting {} into {}",
         asset_name,
         model_dir.display()
@@ -411,11 +411,11 @@ fn download_model() -> anyhow::Result<()> {
     if !status.success() {
         anyhow::bail!("Extraction failed with status: {}", status);
     }
-    log::log_info("Extraction complete");
+    log::log_info("Extraction complete".to_string());
 
     // Clean up the archive file
     let _ = std::fs::remove_file(&dest_file);
-    log::log_info("Model download finished successfully");
+    log::log_info("Model download finished successfully".to_string());
 
     Ok(())
 }

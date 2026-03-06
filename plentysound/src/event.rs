@@ -5,20 +5,22 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-pub struct ProtocolStream<T>
+pub struct ProtocolStream<T, A>
 where
     T: Send + 'static,
+    A: ?Sized + PlentyAPI + Send + 'static
 {
-    api: Arc<dyn PlentyAPI>,
+    api: Arc<A>,
     create_future:
-        fn(&Arc<dyn PlentyAPI>) -> Pin<Box<dyn Future<Output = PlentyAPIResult<Option<T>>> + Send>>,
+        fn(&Arc<A>) -> Pin<Box<dyn Future<Output = PlentyAPIResult<Option<T>>> + Send>>,
     pending_future: Option<Pin<Box<dyn Future<Output = PlentyAPIResult<Option<T>>> + Send>>>,
     stream_name: &'static str,
 }
 
-impl<T> Stream for ProtocolStream<T>
+impl<T, A> Stream for ProtocolStream<T, A>
 where
     T: Send + std::fmt::Debug + 'static,
+    A: ?Sized + PlentyAPI
 {
     type Item = T;
 
@@ -31,7 +33,7 @@ where
         if let Some(fut) = self.pending_future.as_mut() {
             match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(Some(item))) => {
-                    crate::log::log_info(&format!(
+                    crate::log::log_info(format!(
                         "{}: received item {:?}",
                         self.stream_name, item
                     ));
@@ -39,12 +41,12 @@ where
                     Poll::Ready(Some(item))
                 }
                 Poll::Ready(Ok(None)) => {
-                    crate::log::log_info(&format!("{}: connection closed", self.stream_name));
+                    crate::log::log_info(format!("{}: connection closed", self.stream_name));
                     self.pending_future = None;
                     Poll::Ready(None)
                 }
                 Poll::Ready(Err(e)) => {
-                    crate::log::log_error(&format!("{}: error reading: {:?}", self.stream_name, e));
+                    crate::log::log_error(format!("{}: error reading: {:?}", self.stream_name, e));
                     self.pending_future = None;
                     Poll::Ready(None)
                 }
@@ -57,11 +59,11 @@ where
 }
 
 // Type aliases and constructors for specific message types
-pub type ClientCommandStream = ProtocolStream<ClientCommand>;
-pub type DaemonEventStream = ProtocolStream<DaemonEvent>;
+pub type ClientCommandStream<A> = ProtocolStream<ClientCommand, A>;
+pub type DaemonEventStream<A> = ProtocolStream<DaemonEvent, A>;
 
-impl ClientCommandStream {
-    pub fn new(api: Arc<dyn PlentyAPI>) -> Self {
+impl<A> ClientCommandStream<A> where A: ?Sized + PlentyAPI + 'static {
+    pub fn new(api: Arc<A>) -> Self {
         ProtocolStream {
             api,
             create_future: |api| {
@@ -74,8 +76,8 @@ impl ClientCommandStream {
     }
 }
 
-impl DaemonEventStream {
-    pub fn new(api: Arc<dyn PlentyAPI>) -> Self {
+impl<A> DaemonEventStream<A> where A: ?Sized + PlentyAPI + 'static {
+    pub fn new(api: Arc<A>) -> Self {
         ProtocolStream {
             api,
             create_future: |api| {

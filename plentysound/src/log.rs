@@ -24,15 +24,15 @@ pub fn open_log_file() -> Option<std::fs::File> {
     OpenOptions::new().create(true).append(true).open(&path).ok()
 }
 
-pub fn log_info(msg: &str) {
+pub fn log_info(msg: String) {
     log_write("INFO", msg);
 }
 
-pub fn log_error(msg: &str) {
+pub fn log_error(msg: String) {
     log_write("ERROR", msg);
 }
 
-fn log_write(level: &str, msg: &str) {
+fn log_write(level: &str, msg: String) {
     let path = {
         let mut cached = LOG_FILE.lock().unwrap();
         if cached.is_none() {

@@ -41,11 +41,14 @@ pub enum TranscriberOverlay {
     PickSong { word: String, selected: usize },
 }
 
-pub struct ClientApp {
-    pub state: DaemonState,
+pub struct ClientAppState {
+    pub daemon_state: DaemonState,
     pub focus: Panel,
     pub selected_fx: usize,
     pub file_browser: Option<FileBrowser>,
+    pub should_quit: bool,
+    pub status_message: Option<String>,
+
     #[cfg(feature = "transcriber")]
     pub transcriber_overlay: Option<TranscriberOverlay>,
     #[cfg(feature = "transcriber")]
@@ -56,12 +59,13 @@ pub struct ClientApp {
     pub detector_output_description: Option<String>,
     #[cfg(feature = "transcriber")]
     pub selected_word_binding: usize,
-    pub should_quit: bool,
-    pub status_message: Option<String>,
 
     // UI interaction state - rebuilt every frame
     pub interaction: InteractionManager,
+}
 
+pub struct ClientApp {
+    pub state: ClientAppState,
     protocol_api: Arc<dyn PlentyAPI>,
 }
 
@@ -71,83 +75,82 @@ pub enum AppEvent {
 }
 
 impl ClientApp {
-    fn new_with_state(
-        protocol_api: Arc<dyn PlentyAPI>,
-        state: DaemonState,
-    ) -> Result<Self> {
+    fn new_with_state(protocol_api: Arc<dyn PlentyAPI>, daemon_state: DaemonState) -> Result<Self> {
         Ok(ClientApp {
-            state,
-            focus: Panel::Sinks,
-            selected_fx: 0,
-            file_browser: None,
-            #[cfg(feature = "transcriber")]
-            transcriber_overlay: None,
-            #[cfg(feature = "transcriber")]
-            detector_source_node: None,
-            #[cfg(feature = "transcriber")]
-            detector_source_description: None,
-            #[cfg(feature = "transcriber")]
-            detector_output_description: None,
-            #[cfg(feature = "transcriber")]
-            selected_word_binding: 0,
-            should_quit: false,
-            status_message: None,
-            interaction: InteractionManager::new(),
+            state: ClientAppState {
+                daemon_state,
+                focus: Panel::Sinks,
+                selected_fx: 0,
+                file_browser: None,
+                #[cfg(feature = "transcriber")]
+                transcriber_overlay: None,
+                #[cfg(feature = "transcriber")]
+                detector_source_node: None,
+                #[cfg(feature = "transcriber")]
+                detector_source_description: None,
+                #[cfg(feature = "transcriber")]
+                detector_output_description: None,
+                #[cfg(feature = "transcriber")]
+                selected_word_binding: 0,
+                should_quit: false,
+                status_message: None,
+                interaction: InteractionManager::new(),
+            },
             protocol_api,
         })
     }
 
     fn handle_daemon_events(&mut self, evt: DaemonEvent) {
-        log::log_info(format!("CLIENT {:?}", evt).as_str());
+        log::log_info(format!("CLIENT {:?}", evt));
         match evt {
             DaemonEvent::State(s) => {
                 #[cfg(feature = "transcriber")]
                 {
-                    crate::log::log_info(&format!(
+                    crate::log::log_info(format!(
                         "Client received State: detector_status={:?}",
                         s.word_detector_status
                     ));
                     if let WordDetectorStatus::DownloadFailed(ref msg) = s.word_detector_status {
-                        self.status_message = Some(format!("Model download failed: {}", msg));
+                        self.state.status_message = Some(format!("Model download failed: {}", msg));
                     }
                 }
-                self.state = s;
+                self.state.daemon_state = s;
             }
             DaemonEvent::SinksUpdated(sinks) => {
-                self.state.sinks = sinks;
-                if self.state.selected_sink >= self.state.sinks.len()
-                    && !self.state.sinks.is_empty()
+                self.state.daemon_state.sinks = sinks;
+                if self.state.daemon_state.selected_sink >= self.state.daemon_state.sinks.len()
+                    && !self.state.daemon_state.sinks.is_empty()
                 {
-                    self.state.selected_sink = self.state.sinks.len() - 1;
+                    self.state.daemon_state.selected_sink = self.state.daemon_state.sinks.len() - 1;
                 }
             }
             DaemonEvent::PlaybackFinished => {
-                self.state.now_playing = None;
+                self.state.daemon_state.now_playing = None;
             }
             DaemonEvent::NowPlaying(np) => {
-                self.state.now_playing = np;
+                self.state.daemon_state.now_playing = np;
             }
             DaemonEvent::Shutdown => {
-                self.should_quit = true;
+                self.state.should_quit = true;
                 return;
             }
             #[cfg(feature = "transcriber")]
             DaemonEvent::WordDetected(word) => {
-                self.status_message = Some(format!("Word detected: \"{}\"", word));
+                self.state.status_message = Some(format!("Word detected: \"{}\"", word));
             }
         }
     }
 
     fn handle_ui_event(&mut self, ev: CrossTermEvent) {
-        log::log_info(format!("CLIENT {:?}", ev).as_str());
+        log::log_info(format!("CLIENT {:?}", ev));
         match ev {
             CrossTermEvent::Key(key) => {
                 #[cfg(feature = "transcriber")]
-                if self.transcriber_overlay.is_some() {
+                if self.state.transcriber_overlay.is_some() {
                     self.handle_overlay_key(key);
                     return;
                 }
-                if self.file_browser.is_some() {
+                if self.state.file_browser.is_some() {
                     self.handle_filebrowser_key(key);
                 } else {
                     self.handle_main_key(key);
@@ -155,10 +158,10 @@ impl ClientApp {
             }
             CrossTermEvent::Mouse(mouse) => {
                 #[cfg(feature = "transcriber")]
-                if self.transcriber_overlay.is_some() {
+                if self.state.transcriber_overlay.is_some() {
                     return;
                 }
-                if self.file_browser.is_none() {
+                if self.state.file_browser.is_none() {
                     self.handle_mouse(mouse);
                 }
             }
@@ -178,9 +181,9 @@ impl ClientApp {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) {
-        self.status_message = None;
+        self.state.status_message = None;
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => self.state.should_quit = true,
             KeyCode::Tab => self.cycle_focus(),
             KeyCode::BackTab => self.cycle_focus_back(),
             KeyCode::Left => self.handle_left(),
@@ -202,31 +205,31 @@ impl ClientApp {
     fn handle_filebrowser_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                self.file_browser = None;
+                self.state.file_browser = None;
             }
             KeyCode::Up => {
-                if let Some(fb) = &mut self.file_browser {
+                if let Some(fb) = &mut self.state.file_browser {
                     fb.move_up();
                 }
             }
             KeyCode::Down => {
-                if let Some(fb) = &mut self.file_browser {
+                if let Some(fb) = &mut self.state.file_browser {
                     fb.move_down();
                 }
             }
             KeyCode::Enter => {
-                let selected_path = self.file_browser.as_mut().and_then(|fb| fb.select());
+                let selected_path = self.state.file_browser.as_mut().and_then(|fb| fb.select());
                 if let Some(path) = selected_path {
                     let api = self.protocol_api.clone();
                     let path_str = path.display().to_string();
                     tokio::spawn(async move {
                         let _ = api.add_song(path_str).await;
                     });
-                    self.file_browser = None;
+                    self.state.file_browser = None;
                 }
             }
             KeyCode::Backspace => {
-                if let Some(fb) = &mut self.file_browser {
+                if let Some(fb) = &mut self.state.file_browser {
                     fb.navigate_parent();
                 }
             }
@@ -238,14 +241,15 @@ impl ClientApp {
     fn handle_overlay_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
-                self.transcriber_overlay = None;
+                self.state.transcriber_overlay = None;
             }
             _ => {
-                let overlay = self.transcriber_overlay.take();
+                let overlay = self.state.transcriber_overlay.take();
                 match overlay {
                     Some(TranscriberOverlay::SelectSource { mut selected }) => {
                         let input_sinks: Vec<_> = self
                             .state
+                            .daemon_state
                             .sinks
                             .iter()
                             .filter(|s| s.kind == "Input")
@@ -263,22 +267,23 @@ impl ClientApp {
                             }
                             KeyCode::Enter => {
                                 if let Some(sink) = input_sinks.get(selected) {
-                                    self.detector_source_node = Some(sink.id);
-                                    self.detector_source_description =
+                                    self.state.detector_source_node = Some(sink.id);
+                                    self.state.detector_source_description =
                                         Some(sink.description.clone());
-                                    self.transcriber_overlay =
+                                    self.state.transcriber_overlay =
                                         Some(TranscriberOverlay::SelectOutput { selected: 0 });
                                     return;
                                 }
                             }
                             _ => {}
                         }
-                        self.transcriber_overlay =
+                        self.state.transcriber_overlay =
                             Some(TranscriberOverlay::SelectSource { selected });
                     }
                     Some(TranscriberOverlay::SelectOutput { mut selected }) => {
                         let output_sinks: Vec<_> = self
                             .state
+                            .daemon_state
                             .sinks
                             .iter()
                             .filter(|s| s.kind == "Output")
@@ -296,18 +301,22 @@ impl ClientApp {
                             }
                             KeyCode::Enter => {
                                 if let Some(sink) = output_sinks.get(selected) {
-                                    self.detector_output_description =
+                                    self.state.detector_output_description =
                                         Some(sink.description.clone());
                                     // Select this output sink in the main app
-                                    if let Some(idx) =
-                                        self.state.sinks.iter().position(|s| s.id == sink.id)
+                                    if let Some(idx) = self
+                                        .state
+                                        .daemon_state
+                                        .sinks
+                                        .iter()
+                                        .position(|s| s.id == sink.id)
                                     {
                                         let api = self.protocol_api.clone();
                                         tokio::spawn(async move {
                                             let _ = api.select_sink(idx).await;
                                         });
                                     }
-                                    self.transcriber_overlay =
+                                    self.state.transcriber_overlay =
                                         Some(TranscriberOverlay::EnterWord {
                                             input: TextInput::new(),
                                         });
@@ -316,7 +325,7 @@ impl ClientApp {
                             }
                             _ => {}
                         }
-                        self.transcriber_overlay =
+                        self.state.transcriber_overlay =
                             Some(TranscriberOverlay::SelectOutput { selected });
                     }
                     Some(TranscriberOverlay::EnterWord { mut input }) => {
@@ -324,7 +333,7 @@ impl ClientApp {
                             KeyCode::Enter => {
                                 if !input.is_empty() {
                                     let word = input.as_str().to_string();
-                                    self.transcriber_overlay =
+                                    self.state.transcriber_overlay =
                                         Some(TranscriberOverlay::PickSong { word, selected: 0 });
                                     return;
                                 }
@@ -337,7 +346,8 @@ impl ClientApp {
                             }
                             _ => {}
                         }
-                        self.transcriber_overlay = Some(TranscriberOverlay::EnterWord { input });
+                        self.state.transcriber_overlay =
+                            Some(TranscriberOverlay::EnterWord { input });
                     }
                     Some(TranscriberOverlay::PickSong { word, mut selected }) => {
                         match key.code {
@@ -347,48 +357,51 @@ impl ClientApp {
                                 }
                             }
                             KeyCode::Down => {
-                                if !self.state.songs.is_empty()
-                                    && selected < self.state.songs.len() - 1
+                                if !self.state.daemon_state.songs.is_empty()
+                                    && selected < self.state.daemon_state.songs.len() - 1
                                 {
                                     selected += 1;
                                 }
                             }
                             KeyCode::Enter => {
-                                if selected < self.state.songs.len() {
+                                if selected < self.state.daemon_state.songs.len() {
                                     let api = self.protocol_api.clone();
                                     let word_clone = word.clone();
-                                    let src_desc = self.detector_source_description
+                                    let src_desc = self
+                                        .state
+                                        .detector_source_description
                                         .clone()
                                         .unwrap_or_default();
-                                    let out_desc = self.detector_output_description
+                                    let out_desc = self
+                                        .state
+                                        .detector_output_description
                                         .clone()
                                         .unwrap_or_default();
-                                    let node_id = self.detector_source_node;
+                                    let node_id = self.state.detector_source_node;
 
                                     tokio::spawn(async move {
-                                        let _ = api.add_word_mapping(
-                                            word_clone,
-                                            selected,
-                                            src_desc,
-                                            out_desc,
-                                        ).await;
+                                        let _ = api
+                                            .add_word_mapping(
+                                                word_clone, selected, src_desc, out_desc,
+                                            )
+                                            .await;
                                         // Start the detector with the selected source
                                         if let Some(node) = node_id {
                                             let _ = api.start_word_detector(node).await;
                                         }
                                     });
 
-                                    self.transcriber_overlay = None;
-                                    self.status_message = Some(format!(
+                                    self.state.transcriber_overlay = None;
+                                    self.state.status_message = Some(format!(
                                         "Mapped \"{}\" -> {}",
-                                        word, self.state.songs[selected].name
+                                        word, self.state.daemon_state.songs[selected].name
                                     ));
                                     return;
                                 }
                             }
                             _ => {}
                         }
-                        self.transcriber_overlay =
+                        self.state.transcriber_overlay =
                             Some(TranscriberOverlay::PickSong { word, selected });
                     }
                     None => {}
@@ -404,15 +417,16 @@ impl ClientApp {
             return;
         }
 
-        let Some((region, hit)) = self.interaction.hit_test(mouse.column, mouse.row) else {
+        let hit_test = self.state.interaction.hit_test(mouse.column, mouse.row);
+        let Some((region, hit)) = hit_test else {
             return;
         };
 
         match region {
             InteractionRegion::Sinks => {
-                self.focus = Panel::Sinks;
+                self.state.focus = Panel::Sinks;
                 let idx = hit.inner_y as usize;
-                if idx < self.state.sinks.len() {
+                if idx < self.state.daemon_state.sinks.len() {
                     let api = self.protocol_api.clone();
                     tokio::spawn(async move {
                         let _ = api.select_sink(idx).await;
@@ -420,21 +434,21 @@ impl ClientApp {
                 }
             }
             InteractionRegion::Volume => {
-                self.focus = Panel::Volume;
+                self.state.focus = Panel::Volume;
                 let vol = (hit.relative_x * 5.0).clamp(0.0, 5.0);
-                self.state.volume = vol;
+                self.state.daemon_state.volume = vol;
                 let api = self.protocol_api.clone();
                 tokio::spawn(async move {
                     let _ = api.set_volume(vol).await;
                 });
             }
             InteractionRegion::AudioFx => {
-                self.focus = Panel::AudioFx;
-                self.selected_fx = hit.inner_y as usize;
+                self.state.focus = Panel::AudioFx;
+                self.state.selected_fx = hit.inner_y as usize;
                 if hit.inner_y == 0 {
                     // Noise control
                     let val = (hit.relative_x * 0.05).clamp(0.0, 0.05);
-                    self.state.comfort_noise = val;
+                    self.state.daemon_state.comfort_noise = val;
                     let api = self.protocol_api.clone();
                     tokio::spawn(async move {
                         let _ = api.set_comfort_noise(val).await;
@@ -442,7 +456,7 @@ impl ClientApp {
                 } else if hit.inner_y == 1 {
                     // EQ control
                     let val = (hit.relative_x * 3.0).clamp(0.0, 3.0);
-                    self.state.eq_mid_boost = val;
+                    self.state.daemon_state.eq_mid_boost = val;
                     let api = self.protocol_api.clone();
                     tokio::spawn(async move {
                         let _ = api.set_eq_mid_boost(val).await;
@@ -450,13 +464,13 @@ impl ClientApp {
                 }
             }
             InteractionRegion::AddButton => {
-                self.focus = Panel::AddButton;
-                self.file_browser = Some(FileBrowser::new());
+                self.state.focus = Panel::AddButton;
+                self.state.file_browser = Some(FileBrowser::new());
             }
             InteractionRegion::Songs => {
-                self.focus = Panel::Songs;
+                self.state.focus = Panel::Songs;
                 let idx = hit.inner_y as usize;
-                if idx < self.state.songs.len() {
+                if idx < self.state.daemon_state.songs.len() {
                     let api = self.protocol_api.clone();
                     tokio::spawn(async move {
                         let _ = api.select_song(idx).await;
@@ -466,22 +480,23 @@ impl ClientApp {
             }
             #[cfg(feature = "transcriber")]
             InteractionRegion::WordDetectorButton => {
-                self.focus = Panel::WordDetectorButton;
+                self.state.focus = Panel::WordDetectorButton;
                 self.activate();
             }
             #[cfg(feature = "transcriber")]
             InteractionRegion::WordBindings => {
-                self.focus = Panel::WordBindings;
+                self.state.focus = Panel::WordBindings;
                 let bindings = self.bindings_for_selected_song();
                 if !bindings.is_empty() {
-                    self.selected_word_binding = (hit.inner_y as usize).min(bindings.len() - 1);
+                    self.state.selected_word_binding =
+                        (hit.inner_y as usize).min(bindings.len() - 1);
                 }
             }
         }
     }
 
     fn cycle_focus(&mut self) {
-        self.focus = match self.focus {
+        self.state.focus = match self.state.focus {
             Panel::Sinks => Panel::Volume,
             Panel::Volume => Panel::AudioFx,
             Panel::AudioFx => Panel::AddButton,
@@ -507,7 +522,7 @@ impl ClientApp {
     }
 
     fn cycle_focus_back(&mut self) {
-        self.focus = match self.focus {
+        self.state.focus = match self.state.focus {
             #[cfg(feature = "transcriber")]
             Panel::Sinks => {
                 if self.show_word_bindings_panel() {
@@ -538,34 +553,37 @@ impl ClientApp {
     #[cfg(feature = "transcriber")]
     fn show_word_bindings_panel(&self) -> bool {
         matches!(
-            self.state.word_detector_status,
+            self.state.daemon_state.word_detector_status,
             WordDetectorStatus::Ready | WordDetectorStatus::Running
         )
     }
 
     fn handle_left(&mut self) {
-        match self.focus {
+        match self.state.focus {
             Panel::Volume => {
-                self.state.volume = (self.state.volume - 0.05).clamp(0.0, 5.0);
+                self.state.daemon_state.volume =
+                    (self.state.daemon_state.volume - 0.05).clamp(0.0, 5.0);
                 let api = self.protocol_api.clone();
-                let vol = self.state.volume;
+                let vol = self.state.daemon_state.volume;
                 tokio::spawn(async move {
                     let _ = api.set_volume(vol).await;
                 });
             }
-            Panel::AudioFx => match self.selected_fx {
+            Panel::AudioFx => match self.state.selected_fx {
                 0 => {
-                    self.state.comfort_noise = (self.state.comfort_noise - 0.005).clamp(0.0, 0.05);
+                    self.state.daemon_state.comfort_noise =
+                        (self.state.daemon_state.comfort_noise - 0.005).clamp(0.0, 0.05);
                     let api = self.protocol_api.clone();
-                    let val = self.state.comfort_noise;
+                    let val = self.state.daemon_state.comfort_noise;
                     tokio::spawn(async move {
                         let _ = api.set_comfort_noise(val).await;
                     });
                 }
                 1 => {
-                    self.state.eq_mid_boost = (self.state.eq_mid_boost - 0.1).clamp(0.0, 3.0);
+                    self.state.daemon_state.eq_mid_boost =
+                        (self.state.daemon_state.eq_mid_boost - 0.1).clamp(0.0, 3.0);
                     let api = self.protocol_api.clone();
-                    let val = self.state.eq_mid_boost;
+                    let val = self.state.daemon_state.eq_mid_boost;
                     tokio::spawn(async move {
                         let _ = api.set_eq_mid_boost(val).await;
                     });
@@ -577,28 +595,31 @@ impl ClientApp {
     }
 
     fn handle_right(&mut self) {
-        match self.focus {
+        match self.state.focus {
             Panel::Volume => {
-                self.state.volume = (self.state.volume + 0.05).clamp(0.0, 5.0);
+                self.state.daemon_state.volume =
+                    (self.state.daemon_state.volume + 0.05).clamp(0.0, 5.0);
                 let api = self.protocol_api.clone();
-                let vol = self.state.volume;
+                let vol = self.state.daemon_state.volume;
                 tokio::spawn(async move {
                     let _ = api.set_volume(vol).await;
                 });
             }
-            Panel::AudioFx => match self.selected_fx {
+            Panel::AudioFx => match self.state.selected_fx {
                 0 => {
-                    self.state.comfort_noise = (self.state.comfort_noise + 0.005).clamp(0.0, 0.05);
+                    self.state.daemon_state.comfort_noise =
+                        (self.state.daemon_state.comfort_noise + 0.005).clamp(0.0, 0.05);
                     let api = self.protocol_api.clone();
-                    let val = self.state.comfort_noise;
+                    let val = self.state.daemon_state.comfort_noise;
                     tokio::spawn(async move {
                         let _ = api.set_comfort_noise(val).await;
                     });
                 }
                 1 => {
-                    self.state.eq_mid_boost = (self.state.eq_mid_boost + 0.1).clamp(0.0, 3.0);
+                    self.state.daemon_state.eq_mid_boost =
+                        (self.state.daemon_state.eq_mid_boost + 0.1).clamp(0.0, 3.0);
                     let api = self.protocol_api.clone();
-                    let val = self.state.eq_mid_boost;
+                    let val = self.state.daemon_state.eq_mid_boost;
                     tokio::spawn(async move {
                         let _ = api.set_eq_mid_boost(val).await;
                     });
@@ -610,40 +631,40 @@ impl ClientApp {
     }
 
     fn move_up(&mut self) {
-        match self.focus {
+        match self.state.focus {
             Panel::Sinks => {
-                if self.state.selected_sink > 0 {
-                    self.state.selected_sink -= 1;
+                if self.state.daemon_state.selected_sink > 0 {
+                    self.state.daemon_state.selected_sink -= 1;
                     let api = self.protocol_api.clone();
-                    let idx = self.state.selected_sink;
+                    let idx = self.state.daemon_state.selected_sink;
                     tokio::spawn(async move {
                         let _ = api.select_sink(idx).await;
                     });
                 }
             }
             Panel::Songs => {
-                if self.state.selected_song > 0 {
-                    self.state.selected_song -= 1;
+                if self.state.daemon_state.selected_song > 0 {
+                    self.state.daemon_state.selected_song -= 1;
                     let api = self.protocol_api.clone();
-                    let idx = self.state.selected_song;
+                    let idx = self.state.daemon_state.selected_song;
                     tokio::spawn(async move {
                         let _ = api.select_song(idx).await;
                     });
                     #[cfg(feature = "transcriber")]
                     {
-                        self.selected_word_binding = 0;
+                        self.state.selected_word_binding = 0;
                     }
                 }
             }
             Panel::AudioFx => {
-                if self.selected_fx > 0 {
-                    self.selected_fx -= 1;
+                if self.state.selected_fx > 0 {
+                    self.state.selected_fx -= 1;
                 }
             }
             #[cfg(feature = "transcriber")]
             Panel::WordBindings => {
-                if self.selected_word_binding > 0 {
-                    self.selected_word_binding -= 1;
+                if self.state.selected_word_binding > 0 {
+                    self.state.selected_word_binding -= 1;
                 }
             }
             _ => {}
@@ -651,45 +672,47 @@ impl ClientApp {
     }
 
     fn move_down(&mut self) {
-        match self.focus {
+        match self.state.focus {
             Panel::Sinks => {
-                if !self.state.sinks.is_empty()
-                    && self.state.selected_sink < self.state.sinks.len() - 1
+                if !self.state.daemon_state.sinks.is_empty()
+                    && self.state.daemon_state.selected_sink
+                        < self.state.daemon_state.sinks.len() - 1
                 {
-                    self.state.selected_sink += 1;
+                    self.state.daemon_state.selected_sink += 1;
                     let api = self.protocol_api.clone();
-                    let idx = self.state.selected_sink;
+                    let idx = self.state.daemon_state.selected_sink;
                     tokio::spawn(async move {
                         let _ = api.select_sink(idx).await;
                     });
                 }
             }
             Panel::Songs => {
-                if !self.state.songs.is_empty()
-                    && self.state.selected_song < self.state.songs.len() - 1
+                if !self.state.daemon_state.songs.is_empty()
+                    && self.state.daemon_state.selected_song
+                        < self.state.daemon_state.songs.len() - 1
                 {
-                    self.state.selected_song += 1;
+                    self.state.daemon_state.selected_song += 1;
                     let api = self.protocol_api.clone();
-                    let idx = self.state.selected_song;
+                    let idx = self.state.daemon_state.selected_song;
                     tokio::spawn(async move {
                         let _ = api.select_song(idx).await;
                     });
                     #[cfg(feature = "transcriber")]
                     {
-                        self.selected_word_binding = 0;
+                        self.state.selected_word_binding = 0;
                     }
                 }
             }
             Panel::AudioFx => {
-                if self.selected_fx < 1 {
-                    self.selected_fx += 1;
+                if self.state.selected_fx < 1 {
+                    self.state.selected_fx += 1;
                 }
             }
             #[cfg(feature = "transcriber")]
             Panel::WordBindings => {
                 let count = self.bindings_for_selected_song().len();
-                if count > 0 && self.selected_word_binding < count - 1 {
-                    self.selected_word_binding += 1;
+                if count > 0 && self.state.selected_word_binding < count - 1 {
+                    self.state.selected_word_binding += 1;
                 }
             }
             _ => {}
@@ -697,9 +720,9 @@ impl ClientApp {
     }
 
     fn activate(&mut self) {
-        match self.focus {
+        match self.state.focus {
             Panel::AddButton => {
-                self.file_browser = Some(FileBrowser::new());
+                self.state.file_browser = Some(FileBrowser::new());
             }
             Panel::Songs => {
                 let api = self.protocol_api.clone();
@@ -717,34 +740,36 @@ impl ClientApp {
 
     #[cfg(feature = "transcriber")]
     fn activate_word_detector(&mut self) {
-        match &self.state.word_detector_status {
+        match &self.state.daemon_state.word_detector_status {
             WordDetectorStatus::Unavailable | WordDetectorStatus::DownloadFailed(_) => {
                 let api = self.protocol_api.clone();
                 tokio::spawn(async move {
                     let _ = api.start_model_download().await;
                 });
-                self.status_message = Some("Starting model download...".to_string());
+                self.state.status_message = Some("Starting model download...".to_string());
             }
             WordDetectorStatus::Downloading => {
-                self.status_message = Some("Model download in progress...".to_string());
+                self.state.status_message = Some("Model download in progress...".to_string());
             }
             WordDetectorStatus::Ready => {
                 // Open source selection overlay
-                self.transcriber_overlay = Some(TranscriberOverlay::SelectSource { selected: 0 });
+                self.state.transcriber_overlay =
+                    Some(TranscriberOverlay::SelectSource { selected: 0 });
             }
             WordDetectorStatus::Running => {
                 // Open overlay to add more mappings or stop
-                self.transcriber_overlay = Some(TranscriberOverlay::SelectSource { selected: 0 });
+                self.state.transcriber_overlay =
+                    Some(TranscriberOverlay::SelectSource { selected: 0 });
             }
         }
     }
 
     fn delete_selected(&mut self) {
-        match self.focus {
+        match self.state.focus {
             Panel::Songs => {
-                if !self.state.songs.is_empty() {
+                if !self.state.daemon_state.songs.is_empty() {
                     let api = self.protocol_api.clone();
-                    let idx = self.state.selected_song;
+                    let idx = self.state.daemon_state.selected_song;
                     tokio::spawn(async move {
                         let _ = api.remove_song(idx).await;
                     });
@@ -754,14 +779,16 @@ impl ClientApp {
             Panel::WordBindings => {
                 let bindings = self.bindings_for_selected_song();
                 let count = bindings.len();
-                if let Some(&(global_idx, _)) = bindings.get(self.selected_word_binding) {
+                if let Some(&(global_idx, _)) = bindings.get(self.state.selected_word_binding) {
                     drop(bindings);
                     let api = self.protocol_api.clone();
                     tokio::spawn(async move {
                         let _ = api.remove_word_mapping(global_idx).await;
                     });
-                    if self.selected_word_binding > 0 && self.selected_word_binding >= count - 1 {
-                        self.selected_word_binding -= 1;
+                    if self.state.selected_word_binding > 0
+                        && self.state.selected_word_binding >= count - 1
+                    {
+                        self.state.selected_word_binding -= 1;
                     }
                 }
             }
@@ -771,42 +798,18 @@ impl ClientApp {
 
     #[cfg(feature = "transcriber")]
     pub fn bindings_for_selected_song(&self) -> Vec<(usize, &crate::protocol::WordMapping)> {
-        if self.state.songs.is_empty() {
+        if self.state.daemon_state.songs.is_empty() {
             return Vec::new();
         }
-        let selected_path = &self.state.songs[self.state.selected_song].path;
+        let selected_path =
+            &self.state.daemon_state.songs[self.state.daemon_state.selected_song].path;
         self.state
+            .daemon_state
             .word_mappings
             .iter()
             .enumerate()
             .filter(|(_, wm)| wm.song_path == *selected_path)
             .collect()
-    }
-
-    // Accessors for UI compatibility
-    pub fn sinks(&self) -> &[SinkInfo] {
-        &self.state.sinks
-    }
-    pub fn songs(&self) -> &[SongInfo] {
-        &self.state.songs
-    }
-    pub fn selected_sink(&self) -> usize {
-        self.state.selected_sink
-    }
-    pub fn selected_song(&self) -> usize {
-        self.state.selected_song
-    }
-    pub fn volume(&self) -> f32 {
-        self.state.volume
-    }
-    pub fn comfort_noise(&self) -> f32 {
-        self.state.comfort_noise
-    }
-    pub fn eq_mid_boost(&self) -> f32 {
-        self.state.eq_mid_boost
-    }
-    pub fn now_playing(&self) -> Option<&str> {
-        self.state.now_playing.as_deref()
     }
 }
 
@@ -855,8 +858,8 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
 }
 
 async fn run_tui_async(app: &mut ClientApp, daemon_api: Arc<dyn PlentyAPI>) -> Result<()> {
-    use crossterm::event::EventStream;
     use crate::event::DaemonEventStream;
+    use crossterm::event::EventStream;
     use futures::StreamExt;
 
     let original_hook = std::panic::take_hook();
@@ -871,18 +874,21 @@ async fn run_tui_async(app: &mut ClientApp, daemon_api: Arc<dyn PlentyAPI>) -> R
     }));
 
     let mut terminal = setup_terminal()?;
-    terminal.draw(|f| crate::ui::draw(f, app))?;
+    terminal.draw(|f| crate::ui::draw(f, &mut app.state))?;
 
     let mut ui_events = EventStream::new();
     let mut daemon_events = DaemonEventStream::new(daemon_api);
 
     loop {
+        // Using the crossterm:::EventStream and DaemonEventStream
+        // we can wait for new user interaction events here,
+        // let the app generate the new state and then feed the UI with this new state.
         tokio::select! {
             Some(ui_result) = ui_events.next() => {
                 match ui_result {
                     Ok(event) => {
                         app.handle_event(AppEvent::UIEvent(event));
-                        terminal.draw(|f| crate::ui::draw(f, app))?;
+                        terminal.draw(|f| crate::ui::draw(f, &mut app.state))?;
                     }
                     Err(e) => {
                         eprintln!("Error reading UI event: {}", e);
@@ -893,13 +899,13 @@ async fn run_tui_async(app: &mut ClientApp, daemon_api: Arc<dyn PlentyAPI>) -> R
 
             Some(daemon_event) = daemon_events.next() => {
                 app.handle_event(AppEvent::DaemonEvent(daemon_event));
-                terminal.draw(|f| crate::ui::draw(f, app))?;
+                terminal.draw(|f| crate::ui::draw(f, &mut app.state))?;
             }
 
             else => break,
         }
 
-        if app.should_quit {
+        if app.state.should_quit {
             break;
         }
     }
@@ -954,9 +960,7 @@ pub async fn send_stop() -> Result<()> {
         .await
         .context("Failed to receive initial state from daemon")?;
 
-    api.quit()
-        .await
-        .context("Failed to send quit command")?;
+    api.quit().await.context("Failed to send quit command")?;
 
     println!("Sent stop signal to daemon.");
     Ok(())

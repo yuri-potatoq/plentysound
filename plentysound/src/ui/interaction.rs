@@ -75,8 +75,6 @@ impl HitInfo {
 }
 
 impl InteractionManager {
-    /// Creates a new empty InteractionManager
-    ///
     /// This should be called at the start of each frame, before rendering begins.
     pub fn new() -> Self {
         Self {

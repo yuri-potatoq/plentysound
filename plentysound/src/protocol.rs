@@ -323,108 +323,125 @@ where
 }
 
 
-#[async_trait]
+// Macro to implement PlentyAPI trait methods without #[async_trait]
+// Generates Pin<Box<Future>> form directly, matching async_trait's expansion
+macro_rules! impl_trait_methods {
+    () => {};
+
+    // RECEIVER: get_state -> DaemonState;
+    ($fn_name:ident -> $response_type:ty; $($rest:tt)*) => {
+        fn $fn_name<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlentyAPIResult<Option<$response_type>>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.recv_message::<$response_type>().await
+            })
+        }
+        impl_trait_methods!($($rest)*);
+    };
+
+    // SENDER no params: play :: Play;
+    ($fn_name:ident :: $command_variant:ident; $($rest:tt)*) => {
+        fn $fn_name<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlentyAPIResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.send_message(ClientCommand::$command_variant).await
+            })
+        }
+        impl_trait_methods!($($rest)*);
+    };
+
+    // SENDER direct: send_state(state: DaemonState);
+    ($fn_name:ident($param:ident: $param_type:ty); $($rest:tt)*) => {
+        fn $fn_name<'life0, 'async_trait>(
+            &'life0 self,
+            $param: $param_type,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlentyAPIResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.send_message($param).await
+            })
+        }
+        impl_trait_methods!($($rest)*);
+    };
+
+    // SENDER with params: select_sink(sink_id: usize) :: SelectSink;
+    ($fn_name:ident($($param:ident: $param_type:ty),+) :: $command_variant:ident; $($rest:tt)*) => {
+        fn $fn_name<'life0, 'async_trait>(
+            &'life0 self,
+            $($param: $param_type),+
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlentyAPIResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.send_message(ClientCommand::$command_variant($($param),+)).await
+            })
+        }
+        impl_trait_methods!($($rest)*);
+    };
+
+    // SENDER struct params: add_word_mapping { word, song_index, source_description, output_description } -> AddWordMapping;
+    ($fn_name:ident { $($field:ident: $field_type:ty),+ } -> $command_variant:ident; $($rest:tt)*) => {
+        fn $fn_name<'life0, 'async_trait>(
+            &'life0 self,
+            $($field: $field_type),+
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlentyAPIResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.send_message(ClientCommand::$command_variant { $($field),+ }).await
+            })
+        }
+        impl_trait_methods!($($rest)*);
+    };
+}
+
+
+// No #[async_trait] here — the macro generates the Pin<Box<Future>> form directly
 impl<S> PlentyAPI for PlentyAPIImpl<S>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sync,
 {
-    async fn get_state(&self) -> PlentyAPIResult<Option<DaemonState>> {
-        self.recv_message::<DaemonState>().await
-    }
-
-    async fn send_state(&self, state: DaemonState) -> PlentyAPIResult<()> {
-        self.send_message(state).await
-    }
-
-    async fn get_daemon_event(&self) -> PlentyAPIResult<Option<DaemonEvent>> {
-        self.recv_message::<DaemonEvent>().await
-    }
-
-    async fn send_daemon_event(&self, event: DaemonEvent) -> PlentyAPIResult<()> {
-        self.send_message(event).await
-    }
-
-    async fn get_client_command(&self) -> PlentyAPIResult<Option<ClientCommand>> {
-        self.recv_message::<ClientCommand>().await
-    }
-
-    async fn select_sink(&self, sink_id: usize) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::SelectSink(sink_id)).await
-    }
-
-    async fn select_song(&self, song_id: usize) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::SelectSong(song_id)).await
-    }
-
-    async fn play(&self) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::Play).await
-    }
-
-    async fn set_volume(&self, value: f32) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::SetVolume(value)).await
-    }
-
-    async fn set_comfort_noise(&self, value: f32) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::SetComfortNoise(value))
-            .await
-    }
-
-    async fn set_eq_mid_boost(&self, value: f32) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::SetEqMidBoost(value)).await
-    }
-
-    async fn add_song(&self, song_path: String) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::AddSong(song_path)).await
-    }
-
-    async fn remove_song(&self, song_id: usize) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::RemoveSong(song_id)).await
-    }
-
-    async fn refresh_sinks(&self) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::RefreshSinks).await
-    }
-
-    async fn quit(&self) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::Quit).await
+    impl_trait_methods! {
+        get_state -> DaemonState;
+        get_daemon_event -> DaemonEvent;
+        get_client_command -> ClientCommand;
+        send_state(state: DaemonState);
+        send_daemon_event(event: DaemonEvent);
+        play :: Play;
+        refresh_sinks :: RefreshSinks;
+        quit :: Quit;
+        select_sink(sink_id: usize) :: SelectSink;
+        select_song(song_id: usize) :: SelectSong;
+        set_volume(value: f32) :: SetVolume;
+        set_comfort_noise(value: f32) :: SetComfortNoise;
+        set_eq_mid_boost(value: f32) :: SetEqMidBoost;
+        add_song(song_path: String) :: AddSong;
+        remove_song(song_id: usize) :: RemoveSong;
     }
 
     #[cfg(feature = "transcriber")]
-    async fn start_model_download(&self) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::StartModelDownload).await
-    }
-
-    #[cfg(feature = "transcriber")]
-    async fn add_word_mapping(
-        &self,
-        word: String,
-        song_index: usize,
-        source_description: String,
-        output_description: String,
-    ) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::AddWordMapping {
-            word,
-            song_index,
-            source_description,
-            output_description,
-        })
-        .await
-    }
-
-    #[cfg(feature = "transcriber")]
-    async fn remove_word_mapping(&self, mapping_id: usize) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::RemoveWordMapping(mapping_id))
-            .await
-    }
-
-    #[cfg(feature = "transcriber")]
-    async fn start_word_detector(&self, node_id: u32) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::StartWordDetector(node_id))
-            .await
-    }
-
-    #[cfg(feature = "transcriber")]
-    async fn stop_word_detector(&self) -> PlentyAPIResult<()> {
-        self.send_message(ClientCommand::StopWordDetector).await
+    impl_trait_methods! {
+        start_model_download :: StartModelDownload;
+        add_word_mapping { word: String, song_index: usize, source_description: String, output_description: String } -> AddWordMapping;
+        remove_word_mapping(mapping_id: usize) :: RemoveWordMapping;
+        start_word_detector(node_id: u32) :: StartWordDetector;
+        stop_word_detector :: StopWordDetector;
     }
 }
