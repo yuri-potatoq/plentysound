@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audio;
+pub mod audio_cache;
 pub mod client;
 pub mod daemon;
 pub mod event;

@@ -1,7 +1,6 @@
-use crate::client::{ClientApp, ClientAppState, Panel};
-use crate::protocol::PlentyAPI;
+use crate::client::{ClientAppState, Panel};
 use crate::ui::interaction::{InteractionManager, InteractionRegion};
-use crate::widgets::bars::{AudioFxBar, AudioFxBarProps, VolumeBar, VolumeBarProps};
+use crate::widgets::bars::{AudioFxBar, AudioFxBarProps, PlaybackProgressBar, VolumeBar, VolumeBarProps};
 use crate::widgets::buttons::{AddButton, AddButtonProps};
 use crate::widgets::lists::{SinkList, SinkListProps, SongList, SongListProps};
 use crate::widgets::modals::{FileBrowserModal, FileBrowserModalProps};
@@ -34,13 +33,29 @@ pub fn draw(f: &mut Frame, app_state: &mut ClientAppState) {
 
     let size = f.area();
 
+    // Calculate progress bar space based on active playbacks (max 3)
+    let num_playbacks = app_state.daemon_state.active_playbacks.len().min(3);
+    let progress_height = num_playbacks as u16;
+
     let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .constraints(if progress_height > 0 {
+            vec![
+                Constraint::Min(1),
+                Constraint::Length(progress_height),
+                Constraint::Length(1),
+            ]
+        } else {
+            vec![Constraint::Min(1), Constraint::Length(1)]
+        })
         .split(size);
 
     let main_area = outer[0];
-    let help_area = outer[1];
+    let (progress_area, help_area) = if progress_height > 0 {
+        (Some(outer[1]), outer[2])
+    } else {
+        (None, outer[1])
+    };
 
     let main_chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -64,6 +79,11 @@ pub fn draw(f: &mut Frame, app_state: &mut ClientAppState) {
     draw_volume_bar(f, app_state, left_chunks[1]);
     draw_audio_fx_panel(f, app_state, left_chunks[2]);
     draw_right_panel(f, app_state, main_chunks[1]);
+
+    // Render progress bars if any active playbacks
+    if let Some(area) = progress_area {
+        draw_progress_bars(f, app_state, area);
+    }
 
     if let Some(msg) = &app_state.status_message {
         let help = Paragraph::new(Line::from(Span::styled(
@@ -318,4 +338,21 @@ fn draw_song_picker_overlay(
         selected,
     });
     widget.render_with_overlay(f, area);
+}
+
+fn draw_progress_bars(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
+    let num_bars = app_state.daemon_state.active_playbacks.len().min(3);
+    if num_bars == 0 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vec![Constraint::Length(1); num_bars])
+        .split(area);
+
+    for (i, playback) in app_state.daemon_state.active_playbacks.iter().take(3).enumerate() {
+        let widget = PlaybackProgressBar::new(playback);
+        f.render_widget(&widget, chunks[i]);
+    }
 }

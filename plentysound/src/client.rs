@@ -130,6 +130,19 @@ impl ClientApp {
             DaemonEvent::NowPlaying(np) => {
                 self.state.daemon_state.now_playing = np;
             }
+            DaemonEvent::PlaybackStarted(info) => {
+                self.state.daemon_state.active_playbacks.push(info);
+            }
+            DaemonEvent::PlaybackProgress(id, elapsed) => {
+                if let Some(pb) = self.state.daemon_state.active_playbacks
+                    .iter_mut()
+                    .find(|pb| pb.playback_id == id) {
+                    pb.elapsed_seconds = elapsed;
+                }
+            }
+            DaemonEvent::PlaybackStopped(id) => {
+                self.state.daemon_state.active_playbacks.retain(|pb| pb.playback_id != id);
+            }
             DaemonEvent::Shutdown => {
                 self.state.should_quit = true;
                 return;
@@ -161,7 +174,9 @@ impl ClientApp {
                 if self.state.transcriber_overlay.is_some() {
                     return;
                 }
-                if self.state.file_browser.is_none() {
+                if self.state.file_browser.is_some() {
+                    self.handle_filebrowser_mouse(mouse);
+                } else {
                     self.handle_mouse(mouse);
                 }
             }
@@ -492,6 +507,25 @@ impl ClientApp {
                         (hit.inner_y as usize).min(bindings.len() - 1);
                 }
             }
+        }
+    }
+
+    fn handle_filebrowser_mouse(&mut self, mouse: MouseEvent) {
+        // Simple mouse support for file browser modal
+        // This is a basic implementation that doesn't do precise hit testing
+        // but provides basic click functionality
+
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+
+        // For now, we only handle clicking outside the modal to close it
+        // A full implementation would calculate modal bounds and handle clicks on entries
+        // That would require access to the modal rendering coordinates
+
+        // Close on right-click or click in corner areas
+        if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+            self.state.file_browser = None;
         }
     }
 

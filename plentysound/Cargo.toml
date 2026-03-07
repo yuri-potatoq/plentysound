@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 ratatui = "0.30"
-symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
+symphonia = { version = "0.5", features = ["mp3", "flac", "vorbis", "wav"] }
 pipewire = "0.8"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -13,11 +13,14 @@ serde_json = "1"
 serde_yaml = "0.9"
 ksni = "0.2"
 libc = "0.2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "signal", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 async-trait = "0.1"
 plentysound-transcriber = { path = "../plentysound-transcriber", optional = true }
+memmap2 = "0.9"
+sha2 = "0.10"
+dirs = "5.0"
 
 # Platform-specific dependencies to avoid Windows deps on Linux
 [target.'cfg(not(windows))'.dependencies]

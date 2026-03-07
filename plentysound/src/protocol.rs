@@ -53,6 +53,15 @@ pub struct SongInfo {
     pub name: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlaybackInfo {
+    pub song_path: String,
+    pub song_name: String,
+    pub duration_seconds: f32,
+    pub elapsed_seconds: f32,
+    pub playback_id: u64,
+}
+
 #[cfg(feature = "transcriber")]
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub enum WordDetectorStatus {
@@ -86,6 +95,8 @@ pub struct DaemonState {
     pub comfort_noise: f32,
     pub eq_mid_boost: f32,
     pub now_playing: Option<String>,
+    #[serde(default)]
+    pub active_playbacks: Vec<PlaybackInfo>,
     #[cfg(feature = "transcriber")]
     #[serde(default)]
     pub word_detector_status: WordDetectorStatus,
@@ -101,6 +112,9 @@ pub enum DaemonEvent {
     PlaybackFinished,
     NowPlaying(Option<String>),
     Shutdown,
+    PlaybackStarted(PlaybackInfo),
+    PlaybackProgress(u64, f32), // (playback_id, elapsed_seconds)
+    PlaybackStopped(u64),        // playback_id
     #[cfg(feature = "transcriber")]
     WordDetected(String),
 }

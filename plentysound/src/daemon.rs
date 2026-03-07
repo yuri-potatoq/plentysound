@@ -101,6 +101,13 @@ pub async fn run_daemon() -> Result<()> {
             // Process PipeWire events (non-blocking)
             _ = tokio::time::sleep(Duration::from_millis(10)) => {
                 let pw_events = app.process_pw_events();
+
+                // Poll playback progress for UI updates
+                let progress_events = app.poll_playback_progress();
+                for event in &progress_events {
+                    let _ = broadcast_tx.send(event.clone());
+                }
+
                 if !pw_events.is_empty() {
                     #[cfg(feature = "transcriber")]
                     let mut autostarted = false;

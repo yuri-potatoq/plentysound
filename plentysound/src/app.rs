@@ -1,8 +1,13 @@
+use crate::audio_cache::AudioCache;
 use crate::pipewire::{DeviceKind, PwCommand, PwEvent, PwSink};
-use crate::protocol::{ClientCommand, DaemonEvent, DaemonState, SinkInfo, SongInfo};
+use crate::protocol::{ClientCommand, DaemonEvent, DaemonState, PlaybackInfo, SinkInfo, SongInfo};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[cfg(feature = "transcriber")]
 use crate::protocol::{WordDetectorStatus, WordMapping};
@@ -11,6 +16,13 @@ use crate::protocol::{WordDetectorStatus, WordMapping};
 pub struct Song {
     pub path: PathBuf,
     pub name: String,
+}
+
+struct PlaybackHandle {
+    start_time: Instant,
+    duration: f32,
+    song_path: String,
+    song_name: String,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -90,6 +102,9 @@ pub struct DaemonApp {
     pub now_playing: Option<String>,
     pub pw_cmd_tx: Sender<PwCommand>,
     pub pw_evt_rx: Receiver<PwEvent>,
+    pub audio_cache: AudioCache,
+    pub next_playback_id: Arc<AtomicU64>,
+    pub active_playbacks: Arc<Mutex<HashMap<u64, PlaybackHandle>>>,
     #[cfg(feature = "transcriber")]
     pub word_mappings: Vec<WordMapping>,
     #[cfg(feature = "transcriber")]
@@ -136,6 +151,8 @@ impl DaemonApp {
             WordDetectorStatus::Unavailable
         };
 
+        let audio_cache = AudioCache::new(200).expect("Failed to create audio cache");
+
         DaemonApp {
             sinks: Vec::new(),
             selected_sink: 0,
@@ -147,6 +164,9 @@ impl DaemonApp {
             now_playing: None,
             pw_cmd_tx: cmd_tx,
             pw_evt_rx: evt_rx,
+            audio_cache,
+            next_playback_id: Arc::new(AtomicU64::new(0)),
+            active_playbacks: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "transcriber")]
             word_mappings,
             #[cfg(feature = "transcriber")]
@@ -254,8 +274,9 @@ impl DaemonApp {
                 vec![DaemonEvent::State(self.snapshot())]
             }
             ClientCommand::Play => {
-                self.play_selected_song();
-                vec![DaemonEvent::NowPlaying(self.now_playing.clone())]
+                let mut events = self.play_selected_song();
+                events.push(DaemonEvent::NowPlaying(self.now_playing.clone()));
+                events
             }
             ClientCommand::SetVolume(v) => {
                 self.volume = v.clamp(0.0, 5.0);
@@ -359,6 +380,20 @@ impl DaemonApp {
     }
 
     pub fn snapshot(&self) -> DaemonState {
+        let active_playbacks = self.active_playbacks.lock().unwrap()
+            .iter()
+            .map(|(id, handle)| {
+                let elapsed = handle.start_time.elapsed().as_secs_f32();
+                PlaybackInfo {
+                    song_path: handle.song_path.clone(),
+                    song_name: handle.song_name.clone(),
+                    duration_seconds: handle.duration,
+                    elapsed_seconds: elapsed,
+                    playback_id: *id,
+                }
+            })
+            .collect();
+
         DaemonState {
             sinks: self.sinks_to_info(),
             songs: self
@@ -375,6 +410,7 @@ impl DaemonApp {
             comfort_noise: self.comfort_noise,
             eq_mid_boost: self.eq_mid_boost,
             now_playing: self.now_playing.clone(),
+            active_playbacks,
             #[cfg(feature = "transcriber")]
             word_detector_status: self.word_detector_status.clone(),
             #[cfg(feature = "transcriber")]
@@ -397,44 +433,119 @@ impl DaemonApp {
             .collect()
     }
 
-    fn play_selected_song(&mut self) {
+    fn play_selected_song(&mut self) -> Vec<DaemonEvent> {
         if self.songs.is_empty() || self.sinks.is_empty() {
-            return;
+            return vec![];
         }
 
         let song = &self.songs[self.selected_song];
+        let song_path = song.path.display().to_string();
+
+        // Check if already playing - if so, stop it (toggle behavior)
+        let existing_id = self.active_playbacks.lock().unwrap()
+            .iter()
+            .find(|(_, pb)| pb.song_path == song_path)
+            .map(|(id, _)| *id);
+
+        if let Some(id) = existing_id {
+            return self.stop_playback(id);
+        }
+
+        // Start new playback using audio cache
         let sink = &self.sinks[self.selected_sink];
 
-        match crate::audio::decode_file(&song.path) {
-            Ok(decoded) => {
+        match self.audio_cache.get_or_process(&song.path) {
+            Ok(cached_audio) => {
+                let playback_id = self.next_playback_id.fetch_add(1, Ordering::SeqCst);
+
+                let playback_info = PlaybackInfo {
+                    song_path: song_path.clone(),
+                    song_name: song.name.clone(),
+                    duration_seconds: cached_audio.duration_seconds,
+                    elapsed_seconds: 0.0,
+                    playback_id,
+                };
+
+                // Send to PipeWire
                 self.now_playing = Some(song.name.clone());
                 let _ = self.pw_cmd_tx.send(PwCommand::Play {
                     sink_id: sink.id,
                     kind: sink.kind,
                     node_name: sink.name.clone(),
-                    samples: decoded.samples,
-                    sample_rate: decoded.sample_rate,
-                    channels: decoded.channels,
+                    samples: cached_audio.samples_vec(),
+                    sample_rate: cached_audio.sample_rate,
+                    channels: cached_audio.channels,
                     volume: self.volume,
                     comfort_noise: self.comfort_noise,
                     eq_mid_boost: self.eq_mid_boost,
                 });
+
+                // Track playback
+                self.active_playbacks.lock().unwrap().insert(playback_id, PlaybackHandle {
+                    start_time: Instant::now(),
+                    duration: cached_audio.duration_seconds,
+                    song_path: song_path.clone(),
+                    song_name: song.name.clone(),
+                });
+
+                vec![DaemonEvent::PlaybackStarted(playback_info)]
             }
             Err(e) => {
-                crate::log::log_error(format!("Failed to decode {}: {e}", song.name));
+                crate::log::log_error(format!("Failed to process {}: {e}", song.name));
+                vec![]
             }
         }
     }
 
+    fn stop_playback(&mut self, playback_id: u64) -> Vec<DaemonEvent> {
+        if self.active_playbacks.lock().unwrap().remove(&playback_id).is_some() {
+            // Clear now_playing if this was the current song
+            // Note: This is simplified - in a real multi-playback scenario,
+            // we might track which playback is "current" more carefully
+            self.now_playing = None;
+            vec![
+                DaemonEvent::PlaybackStopped(playback_id),
+                DaemonEvent::NowPlaying(None),
+            ]
+        } else {
+            vec![]
+        }
+    }
+
+    pub fn poll_playback_progress(&self) -> Vec<DaemonEvent> {
+        let mut events = Vec::new();
+        let mut playbacks = self.active_playbacks.lock().unwrap();
+
+        playbacks.retain(|id, handle| {
+            let elapsed = handle.start_time.elapsed().as_secs_f32();
+
+            if elapsed >= handle.duration {
+                // Playback finished
+                events.push(DaemonEvent::PlaybackStopped(*id));
+                false  // Remove from active list
+            } else {
+                // Still playing - emit progress (only every ~100ms to reduce events)
+                if elapsed.fract() < 0.1 || elapsed < 0.1 {
+                    events.push(DaemonEvent::PlaybackProgress(*id, elapsed));
+                }
+                true
+            }
+        });
+
+        events
+    }
+
     #[cfg(feature = "transcriber")]
-    pub fn play_song_by_path(&mut self, song_path: &str) {
+    pub fn play_song_by_path(&mut self, song_path: &str) -> Vec<DaemonEvent> {
         let song_idx = self
             .songs
             .iter()
             .position(|s| s.path.display().to_string() == song_path);
         if let Some(idx) = song_idx {
             self.selected_song = idx;
-            self.play_selected_song();
+            self.play_selected_song()
+        } else {
+            vec![]
         }
     }
 
@@ -560,7 +671,8 @@ impl DaemonApp {
                 .find(|wm| wm.word == word)
                 .cloned();
             if let Some(mapping) = mapping {
-                self.play_song_by_path(&mapping.song_path);
+                let mut play_events = self.play_song_by_path(&mapping.song_path);
+                events.append(&mut play_events);
                 events.push(DaemonEvent::WordDetected(word));
             }
         }

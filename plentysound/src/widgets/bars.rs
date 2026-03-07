@@ -248,6 +248,125 @@ impl Widget for &AudioFxBar {
     }
 }
 
+/// Playback progress bar widget
+///
+/// Displays a progress bar for currently playing audio with song name,
+/// elapsed time, total duration, and visual progress percentage.
+///
+/// # Example
+///
+/// ```
+/// use plentysound::widgets::bars::PlaybackProgressBar;
+/// use plentysound::protocol::PlaybackInfo;
+/// use ratatui::Frame;
+///
+/// fn render(f: &mut Frame, playback_info: &PlaybackInfo, area: ratatui::layout::Rect) {
+///     let widget = PlaybackProgressBar::new(playback_info);
+///     f.render_widget(&widget, area);
+/// }
+/// ```
+pub struct PlaybackProgressBar<'a> {
+    pub playback_info: &'a crate::protocol::PlaybackInfo,
+}
+
+impl<'a> PlaybackProgressBar<'a> {
+    pub fn new(playback_info: &'a crate::protocol::PlaybackInfo) -> Self {
+        Self { playback_info }
+    }
+}
+
+impl<'a> Widget for &PlaybackProgressBar<'a> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+
+        let progress = if self.playback_info.duration_seconds > 0.0 {
+            (self.playback_info.elapsed_seconds / self.playback_info.duration_seconds)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let elapsed_min = (self.playback_info.elapsed_seconds / 60.0) as u32;
+        let elapsed_sec = (self.playback_info.elapsed_seconds % 60.0) as u32;
+        let total_min = (self.playback_info.duration_seconds / 60.0) as u32;
+        let total_sec = (self.playback_info.duration_seconds % 60.0) as u32;
+
+        let time_str = format!(
+            "{:02}:{:02} / {:02}:{:02}",
+            elapsed_min, elapsed_sec, total_min, total_sec
+        );
+
+        // Calculate available width for song name
+        let time_width = time_str.len() as u16;
+        let song_max_width = area.width.saturating_sub(time_width + 3); // 3 for spacing
+        let song_name = if self.playback_info.song_name.len() as u16 > song_max_width {
+            format!(
+                "{}...",
+                &self.playback_info.song_name[..song_max_width.saturating_sub(3) as usize]
+            )
+        } else {
+            self.playback_info.song_name.clone()
+        };
+
+        // Build the progress bar
+        let filled_width = (progress * area.width as f32).round() as u16;
+
+        let spans: Vec<Span> = (0..area.width)
+            .map(|i| {
+                if i < filled_width {
+                    Span::styled(
+                        Theme::FILLED_CHAR.to_string(),
+                        Style::default().fg(Color::Cyan).bg(Color::DarkGray),
+                    )
+                } else {
+                    Span::styled(
+                        Theme::EMPTY_CHAR.to_string(),
+                        Style::default().fg(Color::DarkGray),
+                    )
+                }
+            })
+            .collect();
+
+        let line = Line::from(spans);
+        Paragraph::new(line).render(area, buf);
+
+        // Overlay the label (song name + time) in the center
+        let label = format!("{} [{}]", song_name, time_str);
+        let label_width = label.len() as u16;
+        if label_width <= area.width {
+            let label_x = area.x + (area.width.saturating_sub(label_width)) / 2;
+            let label_area = Rect::new(label_x, area.y, label_width.min(area.width), 1);
+
+            // Determine label style based on progress position
+            let label_spans: Vec<Span> = label
+                .chars()
+                .enumerate()
+                .map(|(idx, ch)| {
+                    let abs_x = label_x + idx as u16;
+                    if abs_x < area.x + filled_width {
+                        // Over filled area - bright text on filled background
+                        Span::styled(
+                            ch.to_string(),
+                            Style::default().fg(Color::Black).bg(Color::Cyan),
+                        )
+                    } else {
+                        // Over empty area - dim text
+                        Span::styled(
+                            ch.to_string(),
+                            Style::default().fg(Color::White).bg(Color::Black),
+                        )
+                    }
+                })
+                .collect();
+
+            let label_line = Line::from(label_spans);
+            Paragraph::new(label_line).render(label_area, buf);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
