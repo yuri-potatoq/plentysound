@@ -64,7 +64,16 @@ impl FileBrowser {
         dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
-        self.entries = dirs;
+        self.entries = Vec::new();
+        // Add parent directory entry at the top
+        if let Some(parent) = self.current_dir.parent() {
+            self.entries.push(Entry {
+                name: "..".into(),
+                path: parent.to_path_buf(),
+                is_dir: true,
+            });
+        }
+        self.entries.extend(dirs);
         self.entries.extend(files);
         self.selected = 0;
     }

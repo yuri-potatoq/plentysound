@@ -2,7 +2,6 @@ use crate::widgets::theme::Theme;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Widget},
 };
@@ -58,7 +57,6 @@ impl Widget for &AddButton {
 
         let paragraph = Paragraph::new(Line::from(text)).block(block);
         paragraph.render(area, buf);
-        println!("did write on buffer!!!")
     }
 }
 

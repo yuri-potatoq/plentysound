@@ -238,10 +238,17 @@ fn draw_songs_panel(f: &mut Frame, app_state: &mut ClientAppState, area: Rect) {
 }
 
 fn draw_song_list(f: &mut Frame, app_state: &ClientAppState, area: Rect) {
+    let active_song_names: Vec<&str> = app_state
+        .daemon_state
+        .active_playbacks
+        .iter()
+        .map(|pb| pb.song_name.as_str())
+        .collect();
     let widget = SongList::new(SongListProps {
         songs: &app_state.daemon_state.songs,
         selected: app_state.daemon_state.selected_song,
         now_playing: app_state.daemon_state.now_playing.as_deref(),
+        active_song_names,
         focused: app_state.focus == Panel::Songs,
     });
     f.render_widget(&widget, area);

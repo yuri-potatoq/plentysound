@@ -64,6 +64,107 @@ pub struct ClientAppState {
     pub interaction: InteractionManager,
 }
 
+impl ClientAppState {
+    /// Apply a DaemonEvent to update state.
+    /// This is the single source of truth for how events mutate client state.
+    pub fn apply_event(&mut self, event: DaemonEvent) {
+        match event {
+            DaemonEvent::State(s) => {
+                #[cfg(feature = "transcriber")]
+                if let WordDetectorStatus::DownloadFailed(ref msg) = s.word_detector_status {
+                    self.status_message =
+                        Some(format!("Model download failed: {}", msg));
+                }
+                self.daemon_state = s;
+            }
+            DaemonEvent::SinksUpdated(sinks) => {
+                self.daemon_state.sinks = sinks;
+                if self.daemon_state.selected_sink >= self.daemon_state.sinks.len()
+                    && !self.daemon_state.sinks.is_empty()
+                {
+                    self.daemon_state.selected_sink = self.daemon_state.sinks.len() - 1;
+                }
+            }
+            DaemonEvent::SinkSelected(idx) => {
+                self.daemon_state.selected_sink = idx;
+            }
+            DaemonEvent::SongSelected(idx) => {
+                self.daemon_state.selected_song = idx;
+            }
+            DaemonEvent::VolumeChanged(v) => {
+                self.daemon_state.volume = v;
+            }
+            DaemonEvent::ComfortNoiseChanged(v) => {
+                self.daemon_state.comfort_noise = v;
+            }
+            DaemonEvent::EqMidBoostChanged(v) => {
+                self.daemon_state.eq_mid_boost = v;
+            }
+            DaemonEvent::SongAdded(song) => {
+                self.daemon_state.songs.push(song);
+            }
+            DaemonEvent::SongRemoved {
+                index,
+                new_selected,
+            } => {
+                if index < self.daemon_state.songs.len() {
+                    self.daemon_state.songs.remove(index);
+                }
+                self.daemon_state.selected_song = new_selected;
+            }
+            DaemonEvent::PlaybackFinished => {
+                self.daemon_state.now_playing = None;
+            }
+            DaemonEvent::NowPlaying(np) => {
+                self.daemon_state.now_playing = np;
+            }
+            DaemonEvent::PlaybackStarted(info) => {
+                self.daemon_state.active_playbacks.push(info);
+            }
+            DaemonEvent::PlaybackProgress(id, elapsed) => {
+                if let Some(pb) = self
+                    .daemon_state
+                    .active_playbacks
+                    .iter_mut()
+                    .find(|pb| pb.playback_id == id)
+                {
+                    pb.elapsed_seconds = elapsed;
+                }
+            }
+            DaemonEvent::PlaybackStopped(id) => {
+                self.daemon_state
+                    .active_playbacks
+                    .retain(|pb| pb.playback_id != id);
+            }
+            DaemonEvent::Shutdown => {
+                self.should_quit = true;
+            }
+            #[cfg(feature = "transcriber")]
+            DaemonEvent::WordDetected(word) => {
+                self.status_message = Some(format!("Word detected: \"{}\"", word));
+            }
+            #[cfg(feature = "transcriber")]
+            DaemonEvent::WordDetectorStatusChanged(status) => {
+                if let WordDetectorStatus::DownloadFailed(ref msg) = status {
+                    self.status_message =
+                        Some(format!("Model download failed: {}", msg));
+                }
+                self.daemon_state.word_detector_status = status;
+            }
+            #[cfg(feature = "transcriber")]
+            DaemonEvent::WordMappingAdded(mapping) => {
+                self.daemon_state.word_mappings.push(mapping);
+            }
+            #[cfg(feature = "transcriber")]
+            DaemonEvent::WordMappingRemoved(idx) => {
+                if idx < self.daemon_state.word_mappings.len() {
+                    self.daemon_state.word_mappings.remove(idx);
+                }
+            }
+        }
+    }
+}
+
 pub struct ClientApp {
     pub state: ClientAppState,
     protocol_api: Arc<dyn PlentyAPI>,
@@ -102,60 +203,10 @@ impl ClientApp {
 
     fn handle_daemon_events(&mut self, evt: DaemonEvent) {
         log::log_info(format!("CLIENT {:?}", evt));
-        match evt {
-            DaemonEvent::State(s) => {
-                #[cfg(feature = "transcriber")]
-                {
-                    crate::log::log_info(format!(
-                        "Client received State: detector_status={:?}",
-                        s.word_detector_status
-                    ));
-                    if let WordDetectorStatus::DownloadFailed(ref msg) = s.word_detector_status {
-                        self.state.status_message = Some(format!("Model download failed: {}", msg));
-                    }
-                }
-                self.state.daemon_state = s;
-            }
-            DaemonEvent::SinksUpdated(sinks) => {
-                self.state.daemon_state.sinks = sinks;
-                if self.state.daemon_state.selected_sink >= self.state.daemon_state.sinks.len()
-                    && !self.state.daemon_state.sinks.is_empty()
-                {
-                    self.state.daemon_state.selected_sink = self.state.daemon_state.sinks.len() - 1;
-                }
-            }
-            DaemonEvent::PlaybackFinished => {
-                self.state.daemon_state.now_playing = None;
-            }
-            DaemonEvent::NowPlaying(np) => {
-                self.state.daemon_state.now_playing = np;
-            }
-            DaemonEvent::PlaybackStarted(info) => {
-                self.state.daemon_state.active_playbacks.push(info);
-            }
-            DaemonEvent::PlaybackProgress(id, elapsed) => {
-                if let Some(pb) = self.state.daemon_state.active_playbacks
-                    .iter_mut()
-                    .find(|pb| pb.playback_id == id) {
-                    pb.elapsed_seconds = elapsed;
-                }
-            }
-            DaemonEvent::PlaybackStopped(id) => {
-                self.state.daemon_state.active_playbacks.retain(|pb| pb.playback_id != id);
-            }
-            DaemonEvent::Shutdown => {
-                self.state.should_quit = true;
-                return;
-            }
-            #[cfg(feature = "transcriber")]
-            DaemonEvent::WordDetected(word) => {
-                self.state.status_message = Some(format!("Word detected: \"{}\"", word));
-            }
-        }
+        self.state.apply_event(evt);
     }
 
     fn handle_ui_event(&mut self, ev: CrossTermEvent) {
-        log::log_info(format!("CLIENT {:?}", ev));
         match ev {
             CrossTermEvent::Key(key) => {
                 #[cfg(feature = "transcriber")]
@@ -486,11 +537,32 @@ impl ClientApp {
                 self.state.focus = Panel::Songs;
                 let idx = hit.inner_y as usize;
                 if idx < self.state.daemon_state.songs.len() {
-                    let api = self.protocol_api.clone();
-                    tokio::spawn(async move {
-                        let _ = api.select_song(idx).await;
-                        let _ = api.play().await;
-                    });
+                    let song_name = &self.state.daemon_state.songs[idx].name;
+                    // Check if clicking the stop button [■] at the end of a playing song
+                    // The stop button "[■]" occupies ~4 chars at the right end
+                    let is_active = self.state.daemon_state.active_playbacks
+                        .iter()
+                        .any(|pb| &pb.song_name == song_name);
+                    if is_active && hit.relative_x > 0.85 {
+                        // Stop playback for this song
+                        if let Some(pb) = self.state.daemon_state.active_playbacks
+                            .iter()
+                            .find(|pb| &pb.song_name == song_name)
+                        {
+                            let api = self.protocol_api.clone();
+                            let playback_id = pb.playback_id;
+                            tokio::spawn(async move {
+                                let _ = api.stop_playback(playback_id).await;
+                            });
+                        }
+                    } else {
+                        // Play the song
+                        let api = self.protocol_api.clone();
+                        tokio::spawn(async move {
+                            let _ = api.select_song(idx).await;
+                            let _ = api.play().await;
+                        });
+                    }
                 }
             }
             #[cfg(feature = "transcriber")]
@@ -511,21 +583,47 @@ impl ClientApp {
     }
 
     fn handle_filebrowser_mouse(&mut self, mouse: MouseEvent) {
-        // Simple mouse support for file browser modal
-        // This is a basic implementation that doesn't do precise hit testing
-        // but provides basic click functionality
-
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
             return;
         }
 
-        // For now, we only handle clicking outside the modal to close it
-        // A full implementation would calculate modal bounds and handle clicks on entries
-        // That would require access to the modal rendering coordinates
+        // Compute modal area (must match render: centered_rect(60, 70, full_area))
+        let (term_w, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let full_area = ratatui::layout::Rect::new(0, 0, term_w, term_h);
+        let popup_area = crate::widgets::utils::centered_rect(60, 70, full_area);
 
-        // Close on right-click or click in corner areas
-        if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+        let click_pos: ratatui::layout::Position = (mouse.column, mouse.row).into();
+        if !popup_area.contains(click_pos) {
+            // Click outside modal: close it
             self.state.file_browser = None;
+            return;
+        }
+
+        // Translate click to entry index (account for border)
+        let inner_y = mouse.row.saturating_sub(popup_area.y + 1) as usize;
+        let inner_height = popup_area.height.saturating_sub(2) as usize;
+
+        if let Some(fb) = &mut self.state.file_browser {
+            // Compute scroll offset (same logic as ratatui List auto-scroll)
+            let offset = if inner_height > 0 && fb.selected >= inner_height {
+                fb.selected - inner_height + 1
+            } else {
+                0
+            };
+            let clicked_idx = offset + inner_y;
+
+            if clicked_idx < fb.entries.len() {
+                fb.selected = clicked_idx;
+                let selected_path = fb.select();
+                if let Some(path) = selected_path {
+                    let api = self.protocol_api.clone();
+                    let path_str = path.display().to_string();
+                    tokio::spawn(async move {
+                        let _ = api.add_song(path_str).await;
+                    });
+                    self.state.file_browser = None;
+                }
+            }
         }
     }
 

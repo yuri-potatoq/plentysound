@@ -65,7 +65,10 @@ impl<'a> FileBrowserModal<'a> {
             .entries
             .iter()
             .map(|entry| {
-                if entry.is_dir {
+                if entry.name == ".." {
+                    ListItem::new(format!("{} ..", Theme::PARENT_DIR))
+                        .style(Theme::directory_style())
+                } else if entry.is_dir {
                     ListItem::new(format!("{} {}/", Theme::FOLDER_EMOJI, entry.name))
                         .style(Theme::directory_style())
                 } else {

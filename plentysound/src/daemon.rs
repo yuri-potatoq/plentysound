@@ -40,6 +40,9 @@ pub async fn run_daemon() -> Result<()> {
     let mut sigterm = tokio_unix_signal(TokioSignalKind::terminate())
         .context("Failed to setup SIGTERM handler")?;
 
+    let mut sigusr1 = tokio_unix_signal(TokioSignalKind::user_defined1())
+        .context("Failed to setup SIGUSR1 handler")?;
+
     let mut app = DaemonApp::new();
     app.start_pipewire();
 
@@ -117,10 +120,10 @@ pub async fn run_daemon() -> Result<()> {
                             .iter()
                             .any(|e| matches!(e, DaemonEvent::SinksUpdated(_)));
                         if has_sinks_update {
-                            let was_running = app.word_detector_status == WordDetectorStatus::Running;
+                            let was_running = app.core.word_detector_status == WordDetectorStatus::Running;
                             app.try_autostart_detector();
                             autostarted =
-                                !was_running && app.word_detector_status == WordDetectorStatus::Running;
+                                !was_running && app.core.word_detector_status == WordDetectorStatus::Running;
                         }
                     }
 
@@ -131,14 +134,14 @@ pub async fn run_daemon() -> Result<()> {
 
                     #[cfg(feature = "transcriber")]
                     if autostarted {
-                        let _ = broadcast_tx.send(DaemonEvent::State(app.snapshot()));
+                        let _ = broadcast_tx.send(DaemonEvent::WordDetectorStatusChanged(app.core.word_detector_status.clone()));
                     }
                 }
 
                 // Transcriber: spawn download thread if needed, poll detector matches
                 #[cfg(feature = "transcriber")]
                 {
-                    if app.word_detector_status == WordDetectorStatus::Downloading && !download_spawned {
+                    if app.core.word_detector_status == WordDetectorStatus::Downloading && !download_spawned {
                         download_spawned = true;
                         log::log_info("Spawning model download thread".to_string());
                         let dl_cmd_tx = cmd_tx.clone();
@@ -155,7 +158,7 @@ pub async fn run_daemon() -> Result<()> {
                             }
                         });
                     }
-                    if app.word_detector_status != WordDetectorStatus::Downloading {
+                    if app.core.word_detector_status != WordDetectorStatus::Downloading {
                         download_spawned = false;
                     }
 
@@ -177,6 +180,13 @@ pub async fn run_daemon() -> Result<()> {
             _ = sigterm.recv() => {
                 log::log_info("Received SIGTERM".to_string());
                 shutdown.store(true, Ordering::SeqCst);
+            }
+
+            _ = sigusr1.recv() => {
+                #[cfg(feature = "jemalloc-prof")]
+                jemalloc_dump_profile();
+                #[cfg(not(feature = "jemalloc-prof"))]
+                log::log_info("SIGUSR1 received but jemalloc-prof feature not enabled".to_string());
             }
         }
 
@@ -425,4 +435,32 @@ fn download_model() -> anyhow::Result<()> {
     log::log_info("Model download finished successfully".to_string());
 
     Ok(())
+}
+
+#[cfg(feature = "jemalloc-prof")]
+fn jemalloc_dump_profile() {
+    use std::ffi::CString;
+    use tikv_jemalloc_ctl::raw;
+
+    static DUMP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = DUMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = format!("/tmp/plentysound-heap-{}.prof\0", seq);
+
+    // prof.dump takes a *const c_char filename
+    let name = b"prof.dump\0";
+    let cpath = CString::new(&path[..path.len() - 1]).unwrap();
+    let ptr = cpath.as_ptr() as *const std::ffi::c_char;
+
+    unsafe {
+        match raw::write(name, ptr) {
+            Ok(()) => {
+                log::log_info(format!("Heap profile dumped to {}", &path[..path.len() - 1]));
+                eprintln!("Heap profile dumped to {}", &path[..path.len() - 1]);
+            }
+            Err(e) => {
+                log::log_error(format!("Failed to dump heap profile: {e}"));
+                eprintln!("Failed to dump heap profile: {e}");
+            }
+        }
+    }
 }

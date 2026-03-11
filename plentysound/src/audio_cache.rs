@@ -72,8 +72,8 @@ impl CachedAudio {
         }
     }
 
-    pub fn samples_vec(&self) -> Vec<f32> {
-        self.as_samples().to_vec()
+    pub fn num_samples(&self) -> usize {
+        self.mmap.len() / std::mem::size_of::<f32>()
     }
 }
 
@@ -100,7 +100,6 @@ impl AudioCache {
         let hash = self.hash_path(path);
         let mut metadata = self.metadata.lock().unwrap();
 
-        // Check if cached
         if let Some(entry) = metadata.entries.get_mut(&hash) {
             entry.last_accessed = SystemTime::now();
             Self::update_lru(&mut metadata, &hash);

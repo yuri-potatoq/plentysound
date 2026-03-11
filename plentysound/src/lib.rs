@@ -3,6 +3,7 @@ pub mod audio;
 pub mod audio_cache;
 pub mod client;
 pub mod daemon;
+pub mod daemon_state;
 pub mod event;
 pub mod filebrowser;
 pub mod log;

@@ -21,6 +21,8 @@ plentysound-transcriber = { path = "../plentysound-transcriber", optional = true
 memmap2 = "0.9"
 sha2 = "0.10"
 dirs = "5.0"
+tikv-jemallocator = { version = "0.6", optional = true }
+tikv-jemalloc-ctl = { version = "0.6", optional = true }
 
 # Platform-specific dependencies to avoid Windows deps on Linux
 [target.'cfg(not(windows))'.dependencies]
@@ -33,3 +35,5 @@ ureq = { version = "3", optional = true }
 
 [features]
 transcriber = ["dep:plentysound-transcriber", "dep:ureq"]
+jemalloc = ["tikv-jemallocator"]
+jemalloc-prof = ["jemalloc", "tikv-jemalloc-ctl"]

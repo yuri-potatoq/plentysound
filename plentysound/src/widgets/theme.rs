@@ -34,6 +34,8 @@ impl Theme {
 
     pub const CHECKMARK: &'static str = "\u{2713}"; // ✓
     pub const PLAY_INDICATOR: &'static str = "\u{25b6}"; // ▶
+    pub const STOP_INDICATOR: &'static str = "\u{25a0}"; // ■
+    pub const PARENT_DIR: &'static str = "\u{2b11}"; // ⬑
     pub const FOLDER_EMOJI: &'static str = "\u{1f4c1}"; // 📁
 
     /// Get border style based on focus state

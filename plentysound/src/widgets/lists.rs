@@ -179,6 +179,8 @@ pub struct SongListProps<'a> {
     pub selected: usize,
     /// Name of the currently playing song (if any)
     pub now_playing: Option<&'a str>,
+    /// Names of songs with active playbacks
+    pub active_song_names: Vec<&'a str>,
     /// Whether this widget has focus
     pub focused: bool,
 }
@@ -196,7 +198,7 @@ pub struct SongListProps<'a> {
 /// use ratatui::Frame;
 ///
 /// fn render(f: &mut Frame, songs: &[SongInfo], selected: usize, now_playing: Option<&str>, focused: bool, area: ratatui::layout::Rect) {
-///     let widget = SongList::new(SongListProps { songs, selected, now_playing, focused });
+///     let widget = SongList::new(SongListProps { songs, selected, now_playing, active_song_names: vec![], focused });
 ///     f.render_widget(&widget, area);
 /// }
 /// ```
@@ -225,12 +227,18 @@ impl<'a> Widget for &SongList<'a> {
             .songs
             .iter()
             .map(|song| {
-                let playing = self
+                let is_active = self
                     .props
-                    .now_playing
-                    .is_some_and(|np| np == song.name);
-                let text = if playing {
-                    format!("{} {} (playing)", Theme::PLAY_INDICATOR, song.name)
+                    .active_song_names
+                    .iter()
+                    .any(|&n| n == song.name);
+                let text = if is_active {
+                    format!(
+                        "{} {}  [{}]",
+                        Theme::PLAY_INDICATOR,
+                        song.name,
+                        Theme::STOP_INDICATOR
+                    )
                 } else {
                     song.name.clone()
                 };
@@ -331,6 +339,7 @@ mod tests {
             songs: &songs,
             selected: 0,
             now_playing: Some("Song One"),
+            active_song_names: vec!["Song One"],
             focused: true,
         });
         assert_eq!(widget.props.songs.len(), 2);
@@ -344,6 +353,7 @@ mod tests {
             songs: &songs,
             selected: 0,
             now_playing: None,
+            active_song_names: vec![],
             focused: false,
         });
         widget.render(buffer.area, &mut buffer);
@@ -358,6 +368,7 @@ mod tests {
             songs: &songs,
             selected: 1,
             now_playing: Some("Song Two"),
+            active_song_names: vec!["Song Two"],
             focused: true,
         });
         widget.render(buffer.area, &mut buffer);
@@ -372,6 +383,7 @@ mod tests {
             songs: &songs,
             selected: 0,
             now_playing: None,
+            active_song_names: vec![],
             focused: false,
         });
         widget.render(buffer.area, &mut buffer);

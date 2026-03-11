@@ -1,28 +1,29 @@
 use crate::audio_cache::AudioCache;
-use crate::pipewire::{DeviceKind, PwCommand, PwEvent, PwSink};
-use crate::protocol::{ClientCommand, DaemonEvent, DaemonState, PlaybackInfo, SinkInfo, SongInfo};
+use crate::daemon_state::{DaemonCoreState, SideEffect, Song};
+use crate::pipewire::{PwCommand, PwEvent};
+use crate::protocol::{ClientCommand, DaemonEvent, DaemonState, PlaybackInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+const MAX_CONCURRENT_PLAYBACKS: usize = 4;
+
 #[cfg(feature = "transcriber")]
 use crate::protocol::{WordDetectorStatus, WordMapping};
 
-#[derive(Debug, Clone)]
-pub struct Song {
-    pub path: PathBuf,
-    pub name: String,
-}
+// Re-export Song from daemon_state
+pub use crate::daemon_state::Song as SongReexport;
 
 struct PlaybackHandle {
     start_time: Instant,
     duration: f32,
     song_path: String,
     song_name: String,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -39,7 +40,7 @@ struct Config {
     word_mappings: Vec<WordMappingConfig>,
 }
 
-fn default_volume() -> f32 { 1.0 }
+fn default_volume() -> f32 { 100.0 }
 fn default_comfort_noise() -> f32 { 0.01 }
 fn default_eq_mid_boost() -> f32 { 1.5 }
 
@@ -92,23 +93,12 @@ fn dirs_fallback_config_dir() -> PathBuf {
 }
 
 pub struct DaemonApp {
-    pub sinks: Vec<PwSink>,
-    pub selected_sink: usize,
-    pub songs: Vec<Song>,
-    pub selected_song: usize,
-    pub volume: f32,
-    pub comfort_noise: f32,
-    pub eq_mid_boost: f32,
-    pub now_playing: Option<String>,
+    pub core: DaemonCoreState,
     pub pw_cmd_tx: Sender<PwCommand>,
     pub pw_evt_rx: Receiver<PwEvent>,
     pub audio_cache: AudioCache,
     pub next_playback_id: Arc<AtomicU64>,
     pub active_playbacks: Arc<Mutex<HashMap<u64, PlaybackHandle>>>,
-    #[cfg(feature = "transcriber")]
-    pub word_mappings: Vec<WordMapping>,
-    #[cfg(feature = "transcriber")]
-    pub word_detector_status: WordDetectorStatus,
     #[cfg(feature = "transcriber")]
     pub detector_stop_tx: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(feature = "transcriber")]
@@ -153,24 +143,26 @@ impl DaemonApp {
 
         let audio_cache = AudioCache::new(200).expect("Failed to create audio cache");
 
-        DaemonApp {
-            sinks: Vec::new(),
-            selected_sink: 0,
+        #[allow(unused_mut)]
+        let mut core = DaemonCoreState::new(
             songs,
-            selected_song: 0,
-            volume: config.volume,
-            comfort_noise: config.comfort_noise,
-            eq_mid_boost: config.eq_mid_boost,
-            now_playing: None,
+            config.volume,
+            config.comfort_noise,
+            config.eq_mid_boost,
+        );
+        #[cfg(feature = "transcriber")]
+        {
+            core.word_mappings = word_mappings;
+            core.word_detector_status = word_detector_status;
+        }
+
+        DaemonApp {
+            core,
             pw_cmd_tx: cmd_tx,
             pw_evt_rx: evt_rx,
             audio_cache,
             next_playback_id: Arc::new(AtomicU64::new(0)),
             active_playbacks: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(feature = "transcriber")]
-            word_mappings,
-            #[cfg(feature = "transcriber")]
-            word_detector_status,
             #[cfg(feature = "transcriber")]
             detector_stop_tx: None,
             #[cfg(feature = "transcriber")]
@@ -213,15 +205,17 @@ impl DaemonApp {
     fn save_config(&self) {
         let config = Config {
             songs: self
+                .core
                 .songs
                 .iter()
                 .map(|s| s.path.display().to_string())
                 .collect(),
-            volume: self.volume,
-            comfort_noise: self.comfort_noise,
-            eq_mid_boost: self.eq_mid_boost,
+            volume: self.core.volume,
+            comfort_noise: self.core.comfort_noise,
+            eq_mid_boost: self.core.eq_mid_boost,
             #[cfg(feature = "transcriber")]
             word_mappings: self
+                .core
                 .word_mappings
                 .iter()
                 .map(|wm| WordMappingConfig {
@@ -240,16 +234,10 @@ impl DaemonApp {
         while let Ok(evt) = self.pw_evt_rx.try_recv() {
             match evt {
                 PwEvent::SinksUpdated(new_sinks) => {
-                    self.sinks = new_sinks;
-                    if self.selected_sink >= self.sinks.len() && !self.sinks.is_empty() {
-                        self.selected_sink = self.sinks.len() - 1;
-                    }
-                    events.push(DaemonEvent::SinksUpdated(self.sinks_to_info()));
+                    events.extend(self.core.apply_sinks_update(new_sinks));
                 }
                 PwEvent::PlaybackFinished => {
-                    self.now_playing = None;
-                    events.push(DaemonEvent::PlaybackFinished);
-                    events.push(DaemonEvent::NowPlaying(None));
+                    events.extend(self.core.apply_playback_finished());
                 }
             }
         }
@@ -257,126 +245,55 @@ impl DaemonApp {
     }
 
     pub fn apply_command(&mut self, cmd: ClientCommand) -> Vec<DaemonEvent> {
-        match cmd {
-            ClientCommand::GetState => {
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::SelectSink(idx) => {
-                if idx < self.sinks.len() {
-                    self.selected_sink = idx;
-                }
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::SelectSong(idx) => {
-                if idx < self.songs.len() {
-                    self.selected_song = idx;
-                }
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::Play => {
-                let mut events = self.play_selected_song();
-                events.push(DaemonEvent::NowPlaying(self.now_playing.clone()));
-                events
-            }
-            ClientCommand::SetVolume(v) => {
-                self.volume = v.clamp(0.0, 5.0);
-                self.save_config();
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::SetComfortNoise(v) => {
-                self.comfort_noise = v.clamp(0.0, 0.05);
-                self.save_config();
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::SetEqMidBoost(v) => {
-                self.eq_mid_boost = v.clamp(0.0, 3.0);
-                self.save_config();
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::AddSong(path_str) => {
-                let path = PathBuf::from(&path_str);
-                if path.exists() {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.display().to_string());
-                    self.songs.push(Song { path, name });
-                    self.save_config();
-                }
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::RemoveSong(idx) => {
-                if idx < self.songs.len() {
-                    self.songs.remove(idx);
-                    if self.selected_song >= self.songs.len() && !self.songs.is_empty() {
-                        self.selected_song = self.songs.len() - 1;
-                    }
-                    self.save_config();
-                }
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            ClientCommand::RefreshSinks => {
-                let _ = self.pw_cmd_tx.send(PwCommand::ListSinks);
-                vec![]
-            }
-            ClientCommand::Quit => {
-                vec![DaemonEvent::Shutdown]
-            }
-            #[cfg(feature = "transcriber")]
-            ClientCommand::StartModelDownload => {
-                self.word_detector_status = WordDetectorStatus::Downloading;
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            #[cfg(feature = "transcriber")]
-            ClientCommand::AddWordMapping { word, song_index, source_description, output_description } => {
-                if song_index < self.songs.len() {
-                    let song = &self.songs[song_index];
-                    self.word_mappings.push(WordMapping {
-                        word,
-                        song_name: song.name.clone(),
-                        song_path: song.path.display().to_string(),
-                        source_description,
-                        output_description,
-                    });
-                    self.save_config();
-                }
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            #[cfg(feature = "transcriber")]
-            ClientCommand::RemoveWordMapping(idx) => {
-                if idx < self.word_mappings.len() {
-                    self.word_mappings.remove(idx);
-                    self.save_config();
-                }
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            #[cfg(feature = "transcriber")]
-            ClientCommand::StartWordDetector(node_id) => {
-                self.start_detector(node_id);
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            #[cfg(feature = "transcriber")]
-            ClientCommand::StopWordDetector => {
-                self.stop_detector();
-                vec![DaemonEvent::State(self.snapshot())]
-            }
-            #[cfg(feature = "transcriber")]
-            ClientCommand::ModelDownloadComplete => {
-                crate::log::log_info("ModelDownloadComplete: setting status to Ready".to_string());
-                self.word_detector_status = WordDetectorStatus::Ready;
-                let snap = self.snapshot();
-                crate::log::log_info(format!(
-                    "ModelDownloadComplete: snapshot status = {:?}",
-                    snap.word_detector_status
-                ));
-                vec![DaemonEvent::State(snap)]
-            }
-            #[cfg(feature = "transcriber")]
-            ClientCommand::ModelDownloadFailed(msg) => {
-                self.word_detector_status = WordDetectorStatus::DownloadFailed(msg);
-                vec![DaemonEvent::State(self.snapshot())]
+        // Pre-validate: GetState needs snapshot with active_playbacks
+        if matches!(cmd, ClientCommand::GetState) {
+            return vec![DaemonEvent::State(self.snapshot())];
+        }
+
+        // Pre-validate: AddSong needs filesystem check
+        if let ClientCommand::AddSong(ref path_str) = cmd {
+            let path = PathBuf::from(path_str);
+            if !path.exists() {
+                return vec![];
             }
         }
+
+        let (mut events, side_effects) = self.core.apply_command(cmd);
+
+        for effect in side_effects {
+            match effect {
+                SideEffect::SaveConfig => {
+                    self.save_config();
+                }
+                SideEffect::RefreshSinks => {
+                    let _ = self.pw_cmd_tx.send(PwCommand::ListSinks);
+                }
+                SideEffect::PlaySong => {
+                    let play_events = self.play_selected_song();
+                    events.extend(play_events);
+                }
+                SideEffect::StopPlayback(id) => {
+                    let stop_events = self.stop_playback(id);
+                    events.extend(stop_events);
+                }
+                #[cfg(feature = "transcriber")]
+                SideEffect::StartDetector(node_id) => {
+                    self.start_detector(node_id);
+                    events.push(DaemonEvent::WordDetectorStatusChanged(
+                        self.core.word_detector_status.clone(),
+                    ));
+                }
+                #[cfg(feature = "transcriber")]
+                SideEffect::StopDetector => {
+                    self.stop_detector();
+                    events.push(DaemonEvent::WordDetectorStatusChanged(
+                        self.core.word_detector_status.clone(),
+                    ));
+                }
+            }
+        }
+
+        events
     }
 
     pub fn snapshot(&self) -> DaemonState {
@@ -395,114 +312,92 @@ impl DaemonApp {
             .collect();
 
         DaemonState {
-            sinks: self.sinks_to_info(),
-            songs: self
-                .songs
-                .iter()
-                .map(|s| SongInfo {
-                    path: s.path.display().to_string(),
-                    name: s.name.clone(),
-                })
-                .collect(),
-            selected_sink: self.selected_sink,
-            selected_song: self.selected_song,
-            volume: self.volume,
-            comfort_noise: self.comfort_noise,
-            eq_mid_boost: self.eq_mid_boost,
-            now_playing: self.now_playing.clone(),
+            sinks: self.core.sinks_to_info(),
+            songs: self.core.songs_to_info(),
+            selected_sink: self.core.selected_sink,
+            selected_song: self.core.selected_song,
+            volume: self.core.volume,
+            comfort_noise: self.core.comfort_noise,
+            eq_mid_boost: self.core.eq_mid_boost,
+            now_playing: self.core.now_playing.clone(),
             active_playbacks,
             #[cfg(feature = "transcriber")]
-            word_detector_status: self.word_detector_status.clone(),
+            word_detector_status: self.core.word_detector_status.clone(),
             #[cfg(feature = "transcriber")]
-            word_mappings: self.word_mappings.clone(),
+            word_mappings: self.core.word_mappings.clone(),
         }
-    }
-
-    fn sinks_to_info(&self) -> Vec<SinkInfo> {
-        self.sinks
-            .iter()
-            .map(|s| SinkInfo {
-                id: s.id,
-                name: s.name.clone(),
-                description: s.description.clone(),
-                kind: match s.kind {
-                    DeviceKind::Output => "Output".to_string(),
-                    DeviceKind::Input => "Input".to_string(),
-                },
-            })
-            .collect()
     }
 
     fn play_selected_song(&mut self) -> Vec<DaemonEvent> {
-        if self.songs.is_empty() || self.sinks.is_empty() {
+        if self.core.songs.is_empty() || self.core.sinks.is_empty() {
             return vec![];
         }
 
-        let song = &self.songs[self.selected_song];
-        let song_path = song.path.display().to_string();
+        let song_path_buf = self.core.songs[self.core.selected_song].path.clone();
+        let song_name = self.core.songs[self.core.selected_song].name.clone();
+        let song_path = song_path_buf.display().to_string();
 
-        // Check if already playing - if so, stop it (toggle behavior)
-        let existing_id = self.active_playbacks.lock().unwrap()
-            .iter()
-            .find(|(_, pb)| pb.song_path == song_path)
-            .map(|(id, _)| *id);
-
-        if let Some(id) = existing_id {
-            return self.stop_playback(id);
-        }
+        // Enforce max concurrent playbacks before starting a new one
+        let mut events = self.enforce_max_playbacks();
 
         // Start new playback using audio cache
-        let sink = &self.sinks[self.selected_sink];
+        let sink_id = self.core.sinks[self.core.selected_sink].id;
+        let sink_kind = self.core.sinks[self.core.selected_sink].kind;
+        let sink_name = self.core.sinks[self.core.selected_sink].name.clone();
 
-        match self.audio_cache.get_or_process(&song.path) {
+        match self.audio_cache.get_or_process(&song_path_buf) {
             Ok(cached_audio) => {
                 let playback_id = self.next_playback_id.fetch_add(1, Ordering::SeqCst);
+                let cached_audio = Arc::new(cached_audio);
+                let cancel = Arc::new(AtomicBool::new(false));
 
                 let playback_info = PlaybackInfo {
                     song_path: song_path.clone(),
-                    song_name: song.name.clone(),
+                    song_name: song_name.clone(),
                     duration_seconds: cached_audio.duration_seconds,
                     elapsed_seconds: 0.0,
                     playback_id,
                 };
 
-                // Send to PipeWire
-                self.now_playing = Some(song.name.clone());
+                // Send to PipeWire to play
+                self.core.now_playing = Some(song_name.clone());
                 let _ = self.pw_cmd_tx.send(PwCommand::Play {
-                    sink_id: sink.id,
-                    kind: sink.kind,
-                    node_name: sink.name.clone(),
-                    samples: cached_audio.samples_vec(),
+                    sink_id,
+                    kind: sink_kind,
+                    node_name: sink_name,
+                    cached_audio: cached_audio.clone(),
                     sample_rate: cached_audio.sample_rate,
                     channels: cached_audio.channels,
-                    volume: self.volume,
-                    comfort_noise: self.comfort_noise,
-                    eq_mid_boost: self.eq_mid_boost,
+                    volume: self.core.volume,
+                    comfort_noise: self.core.comfort_noise,
+                    eq_mid_boost: self.core.eq_mid_boost,
+                    cancel: cancel.clone(),
                 });
 
-                // Track playback
+                // track current playing song
                 self.active_playbacks.lock().unwrap().insert(playback_id, PlaybackHandle {
                     start_time: Instant::now(),
                     duration: cached_audio.duration_seconds,
                     song_path: song_path.clone(),
-                    song_name: song.name.clone(),
+                    song_name: song_name.clone(),
+                    cancel,
                 });
 
-                vec![DaemonEvent::PlaybackStarted(playback_info)]
+                events.push(DaemonEvent::NowPlaying(self.core.now_playing.clone()));
+                events.push(DaemonEvent::PlaybackStarted(playback_info));
+                events
             }
             Err(e) => {
-                crate::log::log_error(format!("Failed to process {}: {e}", song.name));
-                vec![]
+                crate::log::log_error(format!("Failed to process {}: {e}", song_name));
+                events
             }
         }
     }
 
     fn stop_playback(&mut self, playback_id: u64) -> Vec<DaemonEvent> {
-        if self.active_playbacks.lock().unwrap().remove(&playback_id).is_some() {
-            // Clear now_playing if this was the current song
-            // Note: This is simplified - in a real multi-playback scenario,
-            // we might track which playback is "current" more carefully
-            self.now_playing = None;
+        if let Some(handle) = self.active_playbacks.lock().unwrap().remove(&playback_id) {
+            handle.cancel.store(true, Ordering::SeqCst);
+            self.core.now_playing = None;
             vec![
                 DaemonEvent::PlaybackStopped(playback_id),
                 DaemonEvent::NowPlaying(None),
@@ -510,6 +405,29 @@ impl DaemonApp {
         } else {
             vec![]
         }
+    }
+
+    fn enforce_max_playbacks(&mut self) -> Vec<DaemonEvent> {
+        let mut events = Vec::new();
+        let mut playbacks = self.active_playbacks.lock().unwrap();
+
+        while playbacks.len() >= MAX_CONCURRENT_PLAYBACKS {
+            let oldest_id = playbacks
+                .iter()
+                .min_by_key(|(_, h)| h.start_time)
+                .map(|(id, _)| *id);
+
+            if let Some(id) = oldest_id {
+                if let Some(handle) = playbacks.remove(&id) {
+                    handle.cancel.store(true, Ordering::SeqCst);
+                    events.push(DaemonEvent::PlaybackStopped(id));
+                }
+            } else {
+                break;
+            }
+        }
+
+        events
     }
 
     pub fn poll_playback_progress(&self) -> Vec<DaemonEvent> {
@@ -520,11 +438,9 @@ impl DaemonApp {
             let elapsed = handle.start_time.elapsed().as_secs_f32();
 
             if elapsed >= handle.duration {
-                // Playback finished
                 events.push(DaemonEvent::PlaybackStopped(*id));
-                false  // Remove from active list
+                false
             } else {
-                // Still playing - emit progress (only every ~100ms to reduce events)
                 if elapsed.fract() < 0.1 || elapsed < 0.1 {
                     events.push(DaemonEvent::PlaybackProgress(*id, elapsed));
                 }
@@ -538,45 +454,40 @@ impl DaemonApp {
     #[cfg(feature = "transcriber")]
     pub fn play_song_by_path(&mut self, song_path: &str) -> Vec<DaemonEvent> {
         let song_idx = self
+            .core
             .songs
             .iter()
             .position(|s| s.path.display().to_string() == song_path);
         if let Some(idx) = song_idx {
-            self.selected_song = idx;
+            self.core.selected_song = idx;
             self.play_selected_song()
         } else {
             vec![]
         }
     }
 
-    /// Try to auto-start the detector if the model is ready, there are word
-    /// mappings, and we can find a matching input source among discovered sinks.
     #[cfg(feature = "transcriber")]
     pub fn try_autostart_detector(&mut self) {
-        if self.word_detector_status != WordDetectorStatus::Ready {
+        if self.core.word_detector_status != WordDetectorStatus::Ready {
             return;
         }
-        if self.word_mappings.is_empty() || self.sinks.is_empty() {
+        if self.core.word_mappings.is_empty() || self.core.sinks.is_empty() {
             return;
         }
-        // Already running
         if self.detector_stop_tx.is_some() {
             return;
         }
 
-        // Try to match the source_description from the first mapping that has one
-        let saved_desc = self.word_mappings.iter()
+        let saved_desc = self.core.word_mappings.iter()
             .map(|wm| wm.source_description.as_str())
             .find(|d| !d.is_empty());
 
         let input_node = if let Some(desc) = saved_desc {
-            // Prefer the saved source
-            self.sinks.iter()
+            self.core.sinks.iter()
                 .find(|s| s.kind == crate::pipewire::DeviceKind::Input && s.description == desc)
-                .or_else(|| self.sinks.iter().find(|s| s.kind == crate::pipewire::DeviceKind::Input))
+                .or_else(|| self.core.sinks.iter().find(|s| s.kind == crate::pipewire::DeviceKind::Input))
         } else {
-            // Fallback: first available input
-            self.sinks.iter().find(|s| s.kind == crate::pipewire::DeviceKind::Input)
+            self.core.sinks.iter().find(|s| s.kind == crate::pipewire::DeviceKind::Input)
         };
 
         if let Some(node) = input_node {
@@ -596,7 +507,7 @@ impl DaemonApp {
 
         let model = crate::protocol::model_path();
         let model_str = model.display().to_string();
-        let keywords: Vec<String> = self.word_mappings.iter().map(|wm| wm.word.clone()).collect();
+        let keywords: Vec<String> = self.core.word_mappings.iter().map(|wm| wm.word.clone()).collect();
 
         if keywords.is_empty() {
             crate::log::log_info("start_detector: no keywords, returning".to_string());
@@ -613,7 +524,7 @@ impl DaemonApp {
 
         self.detector_stop_tx = Some(stop_tx);
         self.detector_match_rx = Some(match_rx);
-        self.word_detector_status = WordDetectorStatus::Running;
+        self.core.word_detector_status = WordDetectorStatus::Running;
 
         std::thread::spawn(move || {
             crate::log::log_info("Detector thread started".to_string());
@@ -643,14 +554,13 @@ impl DaemonApp {
             let _ = tx.send(());
         }
         self.detector_match_rx = None;
-        if self.word_detector_status == WordDetectorStatus::Running {
-            self.word_detector_status = WordDetectorStatus::Ready;
+        if self.core.word_detector_status == WordDetectorStatus::Running {
+            self.core.word_detector_status = WordDetectorStatus::Ready;
         }
     }
 
     #[cfg(feature = "transcriber")]
     pub fn poll_detector_matches(&mut self) -> Vec<DaemonEvent> {
-        // Drain all matches first to release the borrow on self
         let words: Vec<String> = self
             .detector_match_rx
             .as_ref()
@@ -666,6 +576,7 @@ impl DaemonApp {
         let mut events = Vec::new();
         for word in words {
             let mapping = self
+                .core
                 .word_mappings
                 .iter()
                 .find(|wm| wm.word == word)

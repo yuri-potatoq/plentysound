@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex as TokioMutex;
 
 // TODO: improve protocol message structure. Only better JSON structure to call commands
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum ClientCommand {
     GetState,
     SelectSink(usize),
@@ -16,6 +16,7 @@ pub enum ClientCommand {
     SetEqMidBoost(f32),
     AddSong(String),
     RemoveSong(usize),
+    StopPlayback(u64),
     RefreshSinks,
     Quit,
     #[cfg(feature = "transcriber")]
@@ -109,14 +110,27 @@ pub struct DaemonState {
 pub enum DaemonEvent {
     State(DaemonState),
     SinksUpdated(Vec<SinkInfo>),
+    SinkSelected(usize),
+    SongSelected(usize),
+    VolumeChanged(f32),
+    ComfortNoiseChanged(f32),
+    EqMidBoostChanged(f32),
+    SongAdded(SongInfo),
+    SongRemoved { index: usize, new_selected: usize },
     PlaybackFinished,
     NowPlaying(Option<String>),
     Shutdown,
     PlaybackStarted(PlaybackInfo),
     PlaybackProgress(u64, f32), // (playback_id, elapsed_seconds)
-    PlaybackStopped(u64),        // playback_id
+    PlaybackStopped(u64),       // playback_id
     #[cfg(feature = "transcriber")]
     WordDetected(String),
+    #[cfg(feature = "transcriber")]
+    WordDetectorStatusChanged(WordDetectorStatus),
+    #[cfg(feature = "transcriber")]
+    WordMappingAdded(WordMapping),
+    #[cfg(feature = "transcriber")]
+    WordMappingRemoved(usize),
 }
 
 /// Limit protocol message size to 16MB
@@ -180,6 +194,45 @@ impl std::error::Error for PlentyAPIError {
 }
 
 pub type PlentyAPIResult<T> = anyhow::Result<T, anyhow::Error>;
+
+/// Trait defining the protocol API contract
+#[async_trait]
+pub trait PlentyAPI: Send + Sync {
+    async fn get_state(&self) -> PlentyAPIResult<Option<DaemonState>>;
+    async fn send_state(&self, state: DaemonState) -> PlentyAPIResult<()>;
+    async fn get_daemon_event(&self) -> PlentyAPIResult<Option<DaemonEvent>>;
+    async fn send_daemon_event(&self, event: DaemonEvent) -> PlentyAPIResult<()>;
+    async fn get_client_command(&self) -> PlentyAPIResult<Option<ClientCommand>>;
+    async fn select_sink(&self, sink_id: usize) -> PlentyAPIResult<()>;
+    async fn select_song(&self, song_id: usize) -> PlentyAPIResult<()>;
+    async fn play(&self) -> PlentyAPIResult<()>;
+    async fn set_volume(&self, value: f32) -> PlentyAPIResult<()>;
+    async fn set_comfort_noise(&self, value: f32) -> PlentyAPIResult<()>;
+    async fn set_eq_mid_boost(&self, value: f32) -> PlentyAPIResult<()>;
+    async fn add_song(&self, song_path: String) -> PlentyAPIResult<()>;
+    async fn remove_song(&self, song_id: usize) -> PlentyAPIResult<()>;
+    async fn stop_playback(&self, playback_id: u64) -> PlentyAPIResult<()>;
+    async fn refresh_sinks(&self) -> PlentyAPIResult<()>;
+    async fn quit(&self) -> PlentyAPIResult<()>;
+
+    #[cfg(feature = "transcriber")]
+    async fn start_model_download(&self) -> PlentyAPIResult<()>;
+    #[cfg(feature = "transcriber")]
+    async fn add_word_mapping(
+        &self,
+        word: String,
+        song_index: usize,
+        source_description: String,
+        output_description: String,
+    ) -> PlentyAPIResult<()>;
+    #[cfg(feature = "transcriber")]
+    async fn remove_word_mapping(&self, mapping_id: usize) -> PlentyAPIResult<()>;
+    #[cfg(feature = "transcriber")]
+    async fn start_word_detector(&self, node_id: u32) -> PlentyAPIResult<()>;
+    #[cfg(feature = "transcriber")]
+    async fn stop_word_detector(&self) -> PlentyAPIResult<()>;
+}
+
 
 /// Manages async stream I/O
 /// Provides thread-safe async access to the socket
@@ -260,43 +313,6 @@ where
     }
 }
 
-/// Trait defining the protocol API contract
-#[async_trait]
-pub trait PlentyAPI: Send + Sync {
-    async fn get_state(&self) -> PlentyAPIResult<Option<DaemonState>>;
-    async fn send_state(&self, state: DaemonState) -> PlentyAPIResult<()>;
-    async fn get_daemon_event(&self) -> PlentyAPIResult<Option<DaemonEvent>>;
-    async fn send_daemon_event(&self, event: DaemonEvent) -> PlentyAPIResult<()>;
-    async fn get_client_command(&self) -> PlentyAPIResult<Option<ClientCommand>>;
-    async fn select_sink(&self, sink_id: usize) -> PlentyAPIResult<()>;
-    async fn select_song(&self, song_id: usize) -> PlentyAPIResult<()>;
-    async fn play(&self) -> PlentyAPIResult<()>;
-    async fn set_volume(&self, value: f32) -> PlentyAPIResult<()>;
-    async fn set_comfort_noise(&self, value: f32) -> PlentyAPIResult<()>;
-    async fn set_eq_mid_boost(&self, value: f32) -> PlentyAPIResult<()>;
-    async fn add_song(&self, song_path: String) -> PlentyAPIResult<()>;
-    async fn remove_song(&self, song_id: usize) -> PlentyAPIResult<()>;
-    async fn refresh_sinks(&self) -> PlentyAPIResult<()>;
-    async fn quit(&self) -> PlentyAPIResult<()>;
-
-    #[cfg(feature = "transcriber")]
-    async fn start_model_download(&self) -> PlentyAPIResult<()>;
-    #[cfg(feature = "transcriber")]
-    async fn add_word_mapping(
-        &self,
-        word: String,
-        song_index: usize,
-        source_description: String,
-        output_description: String,
-    ) -> PlentyAPIResult<()>;
-    #[cfg(feature = "transcriber")]
-    async fn remove_word_mapping(&self, mapping_id: usize) -> PlentyAPIResult<()>;
-    #[cfg(feature = "transcriber")]
-    async fn start_word_detector(&self, node_id: u32) -> PlentyAPIResult<()>;
-    #[cfg(feature = "transcriber")]
-    async fn stop_word_detector(&self) -> PlentyAPIResult<()>;
-}
-
 /// Unified async API implementation for PlentySound protocol
 pub struct PlentyAPIImpl<S>
 where
@@ -337,8 +353,72 @@ where
 }
 
 
-// Macro to implement PlentyAPI trait methods without #[async_trait]
-// Generates Pin<Box<Future>> form directly, matching async_trait's expansion
+/// Macro to implement PlentyAPI trait methods without #[async_trait].
+/// 
+/// Generates Pin<Box<Future>> form directly, matching async_trait's expansion
+/// 
+/// #### Usage
+/// ```
+/// use plentysound::{impl_trait_methods, protocol::*};
+/// use async_trait::async_trait;
+/// 
+/// struct SomeAPIImpl {}
+/// 
+/// impl SomeAPIImpl {
+///     async fn send_message<T: serde::Serialize>(&self, msg: T) -> PlentyAPIResult<()> {
+///         todo!("send_message")         
+///     }
+/// 
+///     async fn recv_message<T: serde::de::DeserializeOwned>(&self) -> PlentyAPIResult<Option<T>> {
+///         todo!("recv_message")
+///     }
+/// }
+/// 
+/// impl PlentyAPI for SomeAPIImpl {
+///     // All the methods will be implemented as async functions
+///     impl_trait_methods! {
+///         // Receiver pattern: 
+///         // `function_name -> EventResponseType;`
+///         // Implement receiver boiler-plate for `function_name` identifier
+///         // which will return a `PlentyAPIResult<EventResponseType>` without block
+///         get_state -> DaemonState;       
+///         get_daemon_event -> DaemonEvent;
+///         get_client_command -> ClientCommand;
+///
+///         // Sender pattern: 
+///         // `function_name(arg: EventDataType);`
+///         // Implement sender boiler-plate for `function_name` identifier
+///         // which will send event of type `EventDataType`, which was given as argument,
+///         // without block and with no return expect a `PlentyAPIResult<()>`
+///         send_state(state: DaemonState);
+///         send_daemon_event(event: DaemonEvent);
+///         
+///         // Sender pattern: 
+///         // `function_name :: EventDataType;`
+///         // Implement sender boiler-plate for `function_name` identifier
+///         // which will send event of type `EventDataType`, which don't need data arguments,
+///         // without block and with no return expect a `PlentyAPIResult<()>`
+///         play :: Play;
+///         refresh_sinks :: RefreshSinks;
+///         quit :: Quit;
+/// 
+///         // Sender pattern: 
+///         // `function_name(event_arguments: usize) :: RequestEventType;`
+///         // Implement sender boiler-plate for `function_name` identifier
+///         // which will send request event of type `RequestEventType`.
+///         // We use arguments to construct the event `RequestEventType`
+///         select_sink(sink_id: usize) :: SelectSink;
+///         select_song(song_id: usize) :: SelectSong;
+///         set_volume(value: f32) :: SetVolume;
+///         set_comfort_noise(value: f32) :: SetComfortNoise;
+///         set_eq_mid_boost(value: f32) :: SetEqMidBoost;
+///         add_song(song_path: String) :: AddSong;
+///         remove_song(song_id: usize) :: RemoveSong;
+///         stop_playback(playback_id: u64) :: StopPlayback;
+///     }
+/// }
+/// ```
+#[macro_export]
 macro_rules! impl_trait_methods {
     () => {};
 
@@ -448,6 +528,7 @@ where
         set_eq_mid_boost(value: f32) :: SetEqMidBoost;
         add_song(song_path: String) :: AddSong;
         remove_song(song_id: usize) :: RemoveSong;
+        stop_playback(playback_id: u64) :: StopPlayback;
     }
 
     #[cfg(feature = "transcriber")]
