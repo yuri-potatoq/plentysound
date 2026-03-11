@@ -13,6 +13,8 @@
   darwin ? null,
   libvosk ? null,
   enableTranscriber ? false,
+  jemalloc ? null,
+  enableJemalloc ? false,
 }:
 
 let
@@ -43,6 +45,8 @@ let
       darwin.apple_sdk.frameworks.SystemConfiguration
     ] ++ lib.optionals enableTranscriber [
       libvosk
+    ] ++ lib.optionals enableJemalloc [
+      jemalloc
     ];
 
     LIBCLANG_PATH = "${llvmPackages_19.libclang.lib}/lib";
@@ -51,12 +55,18 @@ let
       "-isystem ${llvmPackages_19.libclang.lib}/lib/clang/19/include"
     ];
 
-    cargoExtraArgs = lib.concatStringsSep " " (
-      [ "--offline" ] ++
-      (if enableTranscriber then [ "--features" "transcriber" ] else [ "-p" "plentysound" ])
-    );
+    cargoExtraArgs = let
+      features = lib.optional enableTranscriber "transcriber"
+              ++ lib.optional enableJemalloc "jemalloc";
+      baseArgs = [ "--offline" ]
+        ++ (if enableTranscriber then [] else [ "-p" "plentysound" ])
+        ++ lib.optionals (features != []) [ "--features" (lib.concatStringsSep "," features) ];
+    in lib.concatStringsSep " " baseArgs;
   } // lib.optionalAttrs enableTranscriber {
     LD_LIBRARY_PATH = lib.makeLibraryPath [ libvosk ];
+  } // lib.optionalAttrs enableJemalloc {
+    # Use .a for static linking — no runtime jemalloc dependency needed
+    JEMALLOC_OVERRIDE = "${jemalloc}/lib/libjemalloc_pic.a";
   };
 
   # Aggressive size optimizations for dependencies

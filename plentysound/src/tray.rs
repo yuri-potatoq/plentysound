@@ -46,6 +46,6 @@ pub fn spawn_tray(shutdown: Arc<AtomicBool>, now_playing: Arc<Mutex<Option<Strin
             now_playing,
         };
         let service = ksni::TrayService::new(tray);
-        service.run();
+        let _ = service.run();
     });
 }

@@ -1,3 +1,4 @@
+#[derive(Debug)]
 pub struct TextInput {
     buf: String,
     cursor: usize,

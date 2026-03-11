@@ -70,6 +70,8 @@
           commonPkgArgs = {
             inherit craneLib src;
             inherit (pkgs) lib stdenv;
+            jemalloc = jemallocRuntime;
+            enableJemalloc = true;
           };
 
           plentysound = pkgs.callPackage ./nix/package.nix commonPkgArgs;
@@ -77,6 +79,21 @@
           plentysound-full = pkgs.callPackage ./nix/package.nix (commonPkgArgs // {
             inherit libvosk;
             enableTranscriber = true;
+          });
+
+          # jemalloc for production builds (no profiling, with tikv prefix)
+          jemallocRuntime = pkgs.jemalloc.overrideAttrs (old: {
+            configureFlags = (old.configureFlags or []) ++ [
+              "--with-jemalloc-prefix=_rjem_"
+            ];
+          });
+
+          # jemalloc for dev profiling (with profiling + tikv prefix)
+          jemallocProf = pkgs.jemalloc.overrideAttrs (old: {
+            configureFlags = (old.configureFlags or []) ++ [
+              "--enable-prof"
+              "--with-jemalloc-prefix=_rjem_"
+            ];
           });
 
           devBuildInputs = with pkgs; [
@@ -90,10 +107,15 @@
             pipewire
             dbus
             llvmPackages.libclang
+            jemallocProf
 
             # Dev utilities
             cargo-watch
             just
+            binutils
+            graphviz
+            inferno
+            pprof
           ] ++ lib.optionals stdenv.isDarwin [
             libiconv
             darwin.apple_sdk.frameworks.Security
@@ -151,7 +173,7 @@
             # };
           };
 
-          devShells.default = (crane.mkLib pkgs).overrideToolchain(devToolchain).devShell {
+          devShells.default = ((crane.mkLib pkgs).overrideToolchain devToolchain).devShell {
             checks = {
               inherit plentysound;
             };
@@ -162,6 +184,7 @@
 
             packages = devBuildInputs;
 
+            JEMALLOC_OVERRIDE = "${jemallocProf}/lib/libjemalloc.so";
             RUST_BACKTRACE = "1";
             RUST_LOG = "debug";
           };
@@ -181,9 +204,9 @@
               echo "Available: qemu-system-x86_64, qemu-img, ssh, scp, genisoimage"
               echo ""
               echo "Usage:"
-              echo "  ./vm.sh debian start    # Start Debian VM"
-              echo "  ./vm.sh fedora start    # Start Fedora VM"
-              echo "  ./vm.sh <distro> help   # Show all commands"
+              echo "  ./scripts/vm.sh debian start    # Start Debian VM"
+              echo "  ./scripts/vm.sh fedora start    # Start Fedora VM"
+              echo "  ./scripts/vm.sh <distro> help   # Show all commands"
             '';
           };
         };

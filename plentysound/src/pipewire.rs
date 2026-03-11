@@ -13,9 +13,12 @@ use pipewire::{
     },
     stream::{Stream, StreamFlags},
 };
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 
-// ── Types ────────────────────────────────────────────────────────────────────
+// TODO: maybe migrate to pipewire-native-rs when its stable and working for common platforms
+// https://gitlab.freedesktop.org/pipewire/pipewire-native-rs
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -37,12 +40,13 @@ pub enum PwCommand {
         sink_id: u32,
         kind: DeviceKind,
         node_name: String,
-        samples: Vec<f32>,
+        cached_audio: Arc<crate::audio_cache::CachedAudio>,
         sample_rate: u32,
         channels: u32,
         volume: f32,
         comfort_noise: f32,
         eq_mid_boost: f32,
+        cancel: Arc<AtomicBool>,
     },
 }
 
@@ -52,15 +56,13 @@ pub enum PwEvent {
     PlaybackFinished,
 }
 
-// ── PipeWire thread ──────────────────────────────────────────────────────────
-
 pub fn spawn_pw_thread(
     cmd_rx: Receiver<PwCommand>,
     evt_tx: Sender<PwEvent>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         if let Err(e) = pw_thread_main(cmd_rx, evt_tx) {
-            crate::log::log_error(&format!("PipeWire thread error: {e}"));
+            crate::log::log_error(format!("PipeWire thread error: {e}"));
         }
     })
 }
@@ -119,30 +121,35 @@ fn pw_thread_main(cmd_rx: Receiver<PwCommand>, evt_tx: Sender<PwEvent>) -> Resul
                     if let Some(kind) = kind {
                         let id = global.id;
                         let name = props.get("node.name").unwrap_or("").to_string();
-                        let client_id: Option<u32> = props
-                            .get("client.id")
-                            .and_then(|s| s.parse().ok());
+                        let client_id: Option<u32> =
+                            props.get("client.id").and_then(|s| s.parse().ok());
                         let is_hw_source = media_class == "Audio/Source";
                         let description = match kind {
                             DeviceKind::Input if is_hw_source => {
                                 // Hardware audio source (microphone) — use node.description
-                                props.get("node.description")
-                                    .unwrap_or(&name)
-                                    .to_string()
+                                props.get("node.description").unwrap_or(&name).to_string()
                             }
                             DeviceKind::Input => {
                                 // Application capture stream — resolve client binary
                                 if let Some(cid) = client_id {
                                     client_ids_clone.lock().unwrap().insert(cid);
                                 }
-                                if name.is_empty() { format!("Stream #{id}") } else { name.clone() }
+                                if name.is_empty() {
+                                    format!("Stream #{id}")
+                                } else {
+                                    name.clone()
+                                }
                             }
                             DeviceKind::Output => {
                                 props.get("node.description").unwrap_or(&name).to_string()
                             }
                         };
                         raw_sinks_clone.lock().unwrap().push(RawSink {
-                            id, name, description, kind, client_id,
+                            id,
+                            name,
+                            description,
+                            kind,
+                            client_id,
                         });
                     }
                 }
@@ -182,9 +189,7 @@ fn pw_thread_main(cmd_rx: Receiver<PwCommand>, evt_tx: Sender<PwEvent>) -> Resul
                         .add_listener_local()
                         .info(move |info| {
                             if let Some(props) = info.props() {
-                                let binary = props
-                                    .get("application.process.binary")
-                                    .unwrap_or("");
+                                let binary = props.get("application.process.binary").unwrap_or("");
                                 if !binary.is_empty() {
                                     clients_map_clone
                                         .lock()
@@ -256,7 +261,7 @@ fn pw_thread_main(cmd_rx: Receiver<PwCommand>, evt_tx: Sender<PwEvent>) -> Resul
     let devices = enumerate_devices()?;
     let _ = evt_tx.send(PwEvent::SinksUpdated(devices));
 
-    // Process commands
+    // Process commands received from daemon main thread
     for cmd in cmd_rx {
         match cmd {
             PwCommand::ListSinks => {
@@ -267,21 +272,40 @@ fn pw_thread_main(cmd_rx: Receiver<PwCommand>, evt_tx: Sender<PwEvent>) -> Resul
                 sink_id,
                 kind,
                 node_name: _,
-                samples,
+                cached_audio,
                 sample_rate,
                 channels,
                 volume,
                 comfort_noise,
                 eq_mid_boost,
+                cancel,
             } => {
                 let evt_tx_play = evt_tx.clone();
                 std::thread::spawn(move || {
                     let result = match kind {
-                        DeviceKind::Output => play_audio_threaded(sink_id, samples, sample_rate, channels, volume, comfort_noise, eq_mid_boost),
-                        DeviceKind::Input => play_to_input_stream(sink_id, samples, sample_rate, channels, volume, comfort_noise, eq_mid_boost),
+                        DeviceKind::Output => play_audio_threaded(
+                            sink_id,
+                            cached_audio,
+                            sample_rate,
+                            channels,
+                            volume,
+                            comfort_noise,
+                            eq_mid_boost,
+                            cancel,
+                        ),
+                        DeviceKind::Input => play_to_input_stream(
+                            sink_id,
+                            cached_audio,
+                            sample_rate,
+                            channels,
+                            volume,
+                            comfort_noise,
+                            eq_mid_boost,
+                            cancel,
+                        ),
                     };
                     if let Err(e) = result {
-                        crate::log::log_error(&format!("Playback error: {e}"));
+                        crate::log::log_error(format!("Playback error: {e}"));
                     }
                     let _ = evt_tx_play.send(PwEvent::PlaybackFinished);
                 });
@@ -314,7 +338,9 @@ fn compute_biquad(sample_rate: f32, boost: f32) -> [f32; 5] {
 fn next_noise(state: &std::sync::atomic::AtomicU64) -> f32 {
     use std::sync::atomic::Ordering;
     let mut s = state.load(Ordering::Relaxed);
-    if s == 0 { s = 0xDEADBEEFCAFE; }
+    if s == 0 {
+        s = 0xDEADBEEFCAFE;
+    }
     s ^= s << 13;
     s ^= s >> 7;
     s ^= s << 17;
@@ -324,12 +350,13 @@ fn next_noise(state: &std::sync::atomic::AtomicU64) -> f32 {
 
 fn play_audio_threaded(
     sink_id: u32,
-    samples: Vec<f32>,
+    cached_audio: Arc<crate::audio_cache::CachedAudio>,
     sample_rate: u32,
     channels: u32,
     volume: f32,
     comfort_noise: f32,
     eq_mid_boost: f32,
+    cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     let mainloop = MainLoop::new(None)?;
     let context = Context::new(&mainloop)?;
@@ -366,15 +393,19 @@ fn play_audio_threaded(
         &mut [param],
     )?;
 
+    let samples = cached_audio.as_samples();
     let total_samples = samples.len();
-    let samples = std::sync::Arc::new(samples);
-    let samples_clone = samples.clone();
+    let audio_ref = cached_audio.clone();
     let offset = std::sync::Arc::new(std::sync::Mutex::new(0usize));
     let offset_clone = offset.clone();
     let mainloop_weak = mainloop.downgrade();
+    let cancel_clone = cancel.clone();
 
     let apply_eq = eq_mid_boost != 1.0 && eq_mid_boost > 0.0;
-    let biquad = compute_biquad(sample_rate as f32, if apply_eq { eq_mid_boost } else { 1.0 });
+    let biquad = compute_biquad(
+        sample_rate as f32,
+        if apply_eq { eq_mid_boost } else { 1.0 },
+    );
     let rng_state = std::sync::atomic::AtomicU64::new(0xDEADBEEFCAFE);
     // Biquad state: [x1, x2, y1, y2] per channel (max 8 channels)
     let mut eq_state = [[0.0f32; 4]; 8];
@@ -382,6 +413,16 @@ fn play_audio_threaded(
     let _listener = stream
         .add_local_listener()
         .process(move |stream, _: &mut ()| {
+            // Check cancel flag before processing
+            if cancel_clone.load(AtomicOrdering::Relaxed) {
+                if let Some(ml) = mainloop_weak.upgrade() {
+                    ml.quit();
+                }
+                return;
+            }
+
+            let samples = audio_ref.as_samples();
+
             if let Some(mut buffer) = stream.dequeue_buffer() {
                 let datas = buffer.datas_mut();
                 if datas.is_empty() {
@@ -393,17 +434,14 @@ fn play_audio_threaded(
                     let out_samples = slice.len() / std::mem::size_of::<f32>();
                     let mut pos = offset_clone.lock().unwrap();
 
-                    let remaining = samples_clone.len() - *pos;
+                    let remaining = samples.len() - *pos;
                     let to_write = out_samples.min(remaining);
 
                     let out_f32: &mut [f32] = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            slice.as_mut_ptr() as *mut f32,
-                            out_samples,
-                        )
+                        std::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut f32, out_samples)
                     };
                     for i in 0..to_write {
-                        let mut sample = samples_clone[*pos + i] * volume;
+                        let mut sample = samples[*pos + i] * volume;
 
                         // Apply biquad EQ
                         if apply_eq {
@@ -411,7 +449,8 @@ fn play_audio_threaded(
                             if ch < 8 {
                                 let st = &mut eq_state[ch];
                                 let y = biquad[0] * sample + biquad[1] * st[0] + biquad[2] * st[1]
-                                    - biquad[3] * st[2] - biquad[4] * st[3];
+                                    - biquad[3] * st[2]
+                                    - biquad[4] * st[3];
                                 st[1] = st[0];
                                 st[0] = sample;
                                 st[3] = st[2];
@@ -452,12 +491,13 @@ fn play_audio_threaded(
 
 fn play_to_input_stream(
     target_id: u32,
-    samples: Vec<f32>,
+    cached_audio: Arc<crate::audio_cache::CachedAudio>,
     sample_rate: u32,
     channels: u32,
     volume: f32,
     comfort_noise: f32,
     eq_mid_boost: f32,
+    cancel: Arc<AtomicBool>,
 ) -> Result<()> {
     // Same approach as play_audio_threaded, but using node.target property
     // to tell WirePlumber to route our playback into the target capture stream
@@ -499,21 +539,35 @@ fn play_to_input_stream(
         &mut [param],
     )?;
 
+    let samples = cached_audio.as_samples();
     let total_samples = samples.len();
-    let samples = std::sync::Arc::new(samples);
-    let samples_clone = samples.clone();
+    let audio_ref = cached_audio.clone();
     let offset = std::sync::Arc::new(std::sync::Mutex::new(0usize));
     let offset_clone = offset.clone();
     let mainloop_weak = mainloop.downgrade();
+    let cancel_clone = cancel.clone();
 
     let apply_eq = eq_mid_boost != 1.0 && eq_mid_boost > 0.0;
-    let biquad = compute_biquad(sample_rate as f32, if apply_eq { eq_mid_boost } else { 1.0 });
+    let biquad = compute_biquad(
+        sample_rate as f32,
+        if apply_eq { eq_mid_boost } else { 1.0 },
+    );
     let rng_state = std::sync::atomic::AtomicU64::new(0xCAFEBABE1234);
     let mut eq_state = [[0.0f32; 4]; 8];
 
     let _listener = stream
         .add_local_listener()
         .process(move |stream, _: &mut ()| {
+            // Check cancel flag before processing
+            if cancel_clone.load(AtomicOrdering::Relaxed) {
+                if let Some(ml) = mainloop_weak.upgrade() {
+                    ml.quit();
+                }
+                return;
+            }
+
+            let samples = audio_ref.as_samples();
+
             if let Some(mut buffer) = stream.dequeue_buffer() {
                 let datas = buffer.datas_mut();
                 if datas.is_empty() {
@@ -525,24 +579,22 @@ fn play_to_input_stream(
                     let out_samples = slice.len() / std::mem::size_of::<f32>();
                     let mut pos = offset_clone.lock().unwrap();
 
-                    let remaining = samples_clone.len() - *pos;
+                    let remaining = samples.len() - *pos;
                     let to_write = out_samples.min(remaining);
 
                     let out_f32: &mut [f32] = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            slice.as_mut_ptr() as *mut f32,
-                            out_samples,
-                        )
+                        std::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut f32, out_samples)
                     };
                     for i in 0..to_write {
-                        let mut sample = samples_clone[*pos + i] * volume;
+                        let mut sample = samples[*pos + i] * volume;
 
                         if apply_eq {
                             let ch = i % channels as usize;
                             if ch < 8 {
                                 let st = &mut eq_state[ch];
                                 let y = biquad[0] * sample + biquad[1] * st[0] + biquad[2] * st[1]
-                                    - biquad[3] * st[2] - biquad[4] * st[3];
+                                    - biquad[3] * st[2]
+                                    - biquad[4] * st[3];
                                 st[1] = st[0];
                                 st[0] = sample;
                                 st[3] = st[2];
